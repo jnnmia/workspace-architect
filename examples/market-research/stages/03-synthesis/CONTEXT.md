@@ -1,33 +1,29 @@
-# Stage 03 — 横向对比与结论综合
+# Stage 03 — 跨维度分析与综合矩阵
 
 > 全局路由：[CONTEXT.md](../../CONTEXT.md) | 进度状态：[STATUS.md](../../STATUS.md)
 
-**阶段目标**：形成对比矩阵、关键发现与反证分析
+**阶段目标**：完成主流 AI 编程工具横向权衡矩阵，形成分场景选型推荐逻辑
 
 ## 输入 (Inputs)
 
-- 阅读当前状态 [STATUS.md](../../STATUS.md) 中的上阶段决策与遗留问题。
-- 核对前置阶段输出与根目录 `materials/` 内的相关原始素材。
-- 对照 [brief.md](../../_workspace/brief.md) 与 [style-guide.md](../../_workspace/style-guide.md) 明确约束。
+- 读取 [02-sources/outputs/](../02-sources/outputs/) 的结构化证据台账与 [01-scope/outputs/](../01-scope/outputs/) 评判维度。
 
 ## 执行步骤 (Process)
 
-1. 盘点本阶段所需素材与信息缺口，存在缺口时显式标注，不靠臆测补齐。
-2. 围绕阶段目标整理结构化产物，重要事实保留可追溯出处。
-3. 将产物保存至本阶段 `outputs/` 目录，并同步更新根目录 `STATUS.md`。
+1. 绘制“维护成本 x 安全合规 x 跨会话一致性”三维对比矩阵。
+2. 针对 50 人以上重安全平台团队与 15 人敏捷团队分别提炼差异化组合建议与失效边界。
+3. 记录反面案例与潜在引入风险（规则漂移、提示词膨胀、源码外泄面）。
 
 ## 输出产物 (Outputs)
 
-- 将本阶段产出写入 `outputs/` 目录（使用清晰可读的文件名并附日期或主题）。
-- 如有新增核心事实或边界调整，记录到 `STATUS.md` 的关键决策区。
+- 在 `outputs/` 产出横向分析与选型权衡备忘录 `tradeoff-synthesis.md`。
 
-## 评审卡点 (Quality Gate)
+## 质量卡点 (Quality Gate)
 
-- 产物内容真实对应输入素材与明确出处，无未标记的猜测性结论。
-- 篇幅、语调与受众预期符合 `_workspace/brief.md` 与 `_workspace/style-guide.md`。
-- 本阶段未留有阻断后续推进的未说明缺口。
+- [ ] 矩阵中每一项优选建议均有明确的弃用条件与风险代价说明。
+- [ ] 所有引用结论均回指阶段 02 证据条目，零无源臆断。
 
 ## 交接条件 (Handoff)
 
-- 上述 Quality Gate 全部核验通过，并将产物路径与下一步动作写入 [STATUS.md](../../STATUS.md)。
-- 下一步建议：推进至下一阶段 stages/04-report/CONTEXT.md
+- [ ] 关键选型口径确认写入 [STATUS.md](../../STATUS.md)，交由阶段 04 撰写最终报告。
+- 下一步：推进至下一阶段 [04-report/CONTEXT.md](../04-report/CONTEXT.md)

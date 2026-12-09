@@ -2,21 +2,21 @@
 
 ## Voice & Tone
 
-- **Tone**: Clear, direct, and grounded in verifiable evidence; avoid vague filler or inflated claims.
-- **Structure**: Lead with key takeaways and structured comparisons before expanding supporting detail.
+- **Tone**: Clear, restrained, and evidence-first; avoid vague filler or inflated claims.
+- **Structure**: Lead with key decisions and structured takeaways before expanding supporting details.
 
 ## Evidence & Citation Standards
 
-- Every factual claim, metric, and external quote MUST reference a traceable file under `materials/` or a cited primary source.
-- Unverified points MUST be tagged `[UNVERIFIED]` explicitly rather than guessed or smoothed over.
-- Preserve original qualifiers, timeframes, and scope limits when summarizing source documents.
+- Every factual claim, metric, and external quote MUST cite a traceable file under `materials/` or an explicit primary URL.
+- Unverified statements MUST be tagged `[UNVERIFIED]` explicitly rather than smoothed over with guesses.
+- Preserve original scope limits, sample sizes, and dates when summarizing source materials.
 
 ## Formatting Conventions
 
-- Prefer scannable headings, concise bullet points, and comparison tables.
-- Keep terminology consistent across all stages and deliverables.
+- Favor clear section hierarchy, bulleted evidence, and comparison tables for quick scanning.
+- Keep domain terminology consistent across every stage and output.
 
 ## Non-Negotiable Constraints
 
-- **DO**: Check deliverables against [brief.md](brief.md) and write stage artifacts into the active stage's `outputs/` folder.
-- **DO NOT**: Present unverified assumptions as facts, or dump raw research notes into root [CONTEXT.md](../CONTEXT.md).
+- **DO**: Align outputs with [brief.md](brief.md) and write stage deliverables to the active stage's `outputs/` folder.
+- **DO NOT**: Present unverified assumptions as confirmed facts, or paste raw research dumps into root [CONTEXT.md](../CONTEXT.md).

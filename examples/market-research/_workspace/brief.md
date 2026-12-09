@@ -1,22 +1,25 @@
-# Workspace Brief — ai-coding-research
+# Workspace Brief — market-research
 
-## Objective & Deliverable
+- Owner: 工程效能与研究小组
+- Status: `active`
 
-- **核心目标**：AI 编程工具生态与企业落地专题研究
-- **最终交付物**：待与合作方确认最终输出格式（如调研报告、长文定稿、提案包或知识库条目）。
+## 目标与交付物 (Objective & Deliverable)
 
-## Target Audience
+- **核心目标**：企业级 AI 编程工具生态与落地选型专题调研（聚焦多工具规则同步、隐私边界与工程效能 ROI）。
+- **最终交付物**：面向技术 VP 的企业级 AI 编程工具选型与落地研究报告（含横向对比矩阵、安全准入门槛与灰度推进方案）。
 
-- **主要读者**：待明确阅读对象、决策角色与背景知识水平。
-- **使用场景**：待明确交付物将在何种场景下被阅读或决策使用。
+## 目标受众 (Target Audience)
 
-## In-Scope / Out-of-Scope Boundaries
+- **主要读者 / 接收方**：研发平台负责人、工程效能团队与技术 VP
+- **使用场景**：用于 Q1 研发工具采购评审与百人规模研发团队试用试点立项决策。
 
-- **包含范围 (In-Scope)**：围绕上述核心目标展开的资料核查、结构梳理、成稿打磨与复核定稿。
-- **不包含范围 (Out-of-Scope)**：未经确认擅自扩写无关主题；将软件源码开发规范混入本非工程工作区。
+## 范围边界 (In-Scope / Out-of-Scope Boundaries)
 
-## Success Criteria & Review Sign-off
+- **包含范围 (In-Scope)**：主流终端/IDE AI 编程助手的规则配置机制、私有化安全约束、跨会话协作稳定性与 2 组一手研发团队访谈验证。
+- **不包含范围 (Out-of-Scope)**：自研底层大模型训练评估；具体单一业务线源码重构排期。
 
-1. 所有关键事实与数据 MUST 可追溯至 `materials/` 原始素材或明确出处。
-2. 各阶段产出 MUST 通过对应 `CONTEXT.md` 中的质量卡点检查并由人工审阅确认。
-3. 最终交付前 MUST 通过只读审计（无断链、无未替换模板槽位、L0 上下文体积受控）。
+## 验收与质量卡点 (Success Criteria & Review Sign-off)
+
+1. 所有关键事实与数据 MUST 可追溯至 [materials/](../materials/) 原始访谈/测试材料或明确一手链接，无法证实之处标记为 `[待核实]`。
+2. 各阶段产出 MUST 满足对应 `CONTEXT.md` 中的质量卡点（Quality Gate）并通过人工审阅确认。
+3. 交付前 MUST 通过工作区只读审计（零断链、零幽灵进度、零未替换占位符、上下文体积受控）。

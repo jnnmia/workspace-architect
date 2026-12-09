@@ -1,22 +1,25 @@
 # Workspace Brief — [WORKSPACE_NAME]
 
+- Owner: Workspace maintainer
+- Status: `active`
+
 ## Objective & Deliverable
 
 - **Core Goal**: [WORKSPACE_GOAL]
-- **Final Deliverable**: To be confirmed with stakeholders (e.g. research report, long-form article, client proposal, or curated knowledge base).
+- **Final Deliverable**: [FINAL_DELIVERABLE]
 
 ## Target Audience
 
-- **Primary Readers**: Define target readers, decision roles, and domain familiarity.
-- **Decision Context**: Clarify where and how the deliverable will be reviewed or applied.
+- **Primary Audience**: [TARGET_AUDIENCE]
+- **Decision / Usage Context**: Specify how stakeholders will read, review, or apply the final deliverable.
 
 ## In-Scope / Out-of-Scope Boundaries
 
-- **In-Scope**: Source verification, structured synthesis, drafting, and quality review strictly aligned with the stated goal.
-- **Out-of-Scope**: Speculative side-topics outside the brief or mixing software engineering rules into a non-engineering workspace.
+- **In-Scope**: Evidence gathering, structured synthesis, deliverable creation, quality gate verification, and final handoff strictly aligned with the stated goal.
+- **Out-of-Scope**: Unconfirmed scope expansion or mixing software build rules into a non-engineering workspace.
 
 ## Success Criteria & Review Sign-off
 
-1. Every key claim and statistic MUST trace back to `materials/` or an explicitly cited primary source.
-2. Each stage output MUST clear the quality gate in its `CONTEXT.md` before handoff.
-3. Final delivery MUST pass read-only workspace audit (zero broken links, zero unresolved placeholders, lean L0 entry).
+1. Every factual claim and metric MUST trace back to [materials/](../materials/) or a cited source; flag unverified points explicitly as `[UNVERIFIED]`.
+2. Each stage deliverable MUST satisfy its stage Quality Gate before advancing.
+3. Final handoff MUST pass read-only workspace audit (zero broken links, zero ghost progress, zero unresolved placeholders, bounded context size).

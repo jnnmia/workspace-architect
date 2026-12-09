@@ -1,28 +1,30 @@
-# STATUS.md — ai-coding-research
+# STATUS.md — market-research
 
-## Current Active Stage
+## 当前活跃阶段 (Current Active Stage)
 
 - Active stage: `02-sources`
 - Stage context: [stages/02-sources/CONTEXT.md](stages/02-sources/CONTEXT.md)
 - Working status: `in-progress`
 
-## Stage Progress
+## 阶段进度 (Stage Progress)
 
-- [x] `01-scope` — 已完成研究范围确认（见 [research-scope.md](stages/01-scope/outputs/research-scope.md)）
-- [ ] `02-sources` — 进行中：搜集补充公开官方文档与企业安全条款对比依据
+<!-- STAGE PROGRESS START -->
+- [x] `01-scope` — 已完成（产出：[research-scope.md](stages/01-scope/outputs/research-scope.md)）
+- [ ] `02-sources` — 进行中（当前活跃阶段）
 - [ ] `03-synthesis` — 待开始
 - [ ] `04-report` — 待开始
+<!-- STAGE PROGRESS END -->
 
-## Key Decisions Log
+## 关键决策记录 (Key Decisions Log)
 
-- 确定研究面向技术 VP 决策报告，重点评估多工具规则维护与企业安全边界。
-- 未查证公开基准数据的结论一律标注 `[待核实]`。
+- 完成 Stage 01 研究边界锁定：聚焦多工具规则维护成本、企业私有安全门槛与长周期跨会话可交接性三大维度。
+- 决定同时覆盖 50 人平台团队（强安全合规）与 15 人敏捷团队（多端一致）两类样本画像。
 
-## Open Questions / Blockers
+## 待决问题与阻塞 (Open Questions / Blockers)
 
-- 需补齐外部公开安全白皮书引用链接（见 [interview-notes.md](materials/interview-notes.md)）。
+- 公开基准测试中多 Agent 工具长周期退化率尚未查明一手出处，暂在 [interview-notes.md](materials/interview-notes.md) 标为 `[待核实]`。
 
-## Next Concrete Action
+## 下一步具体动作 (Next Concrete Action)
 
-1. 阅读 [stages/02-sources/CONTEXT.md](stages/02-sources/CONTEXT.md) 并对照 [style-guide.md](_workspace/style-guide.md) 的引用规则。
-2. 在 `stages/02-sources/outputs/` 生成一手来源索引表后，再切换至 `03-synthesis`。
+1. 打开 [stages/02-sources/CONTEXT.md](stages/02-sources/CONTEXT.md)，按维度搜集官方文档与安全条款并输出 `stages/02-sources/outputs/source-matrix.md`。
+2. 复核 [interview-notes.md](materials/interview-notes.md) 中的 `[待核实]` 指标并补充原始出处。

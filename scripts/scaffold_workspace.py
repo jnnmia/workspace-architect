@@ -5,11 +5,12 @@ Uses only Python standard library (zero external dependencies, Python 3.9+).
 
 Exit codes (scripted callers should branch on exit codes, not stdout text):
   0: Success (including read-only detect/inventory with zero traces found).
-  1: Rule/validation failure (audit errors or --strict warnings, unknown tool key,
-     missing CONTEXT.md on link --strict, detect --fail-if-empty, invalid stage slug).
-  2: Filesystem/CLI/I/O error (missing or non-directory --dir, directory collision,
-     non-UTF-8 file, missing template, symlink/path escape, missing required flags,
-     or negative integer arguments).
+  1: Rule/structural failure (audit errors or --strict warnings, unknown tool key,
+     missing CONTEXT.md on link --strict, detect --fail-if-empty with no active/disk
+     tools, invalid or duplicate stage slugs).
+  2: Filesystem/CLI/I/O error (missing or non-directory --dir, permission error,
+     directory collision, non-UTF-8 file, missing template, null byte or symlink/path
+     escape, missing required flags, or negative integer arguments).
 """
 
 from __future__ import annotations
@@ -22,15 +23,20 @@ import sys
 import urllib.parse
 from collections.abc import Mapping
 from pathlib import Path
+from typing import NamedTuple
 
 WORKSPACE_START_MARKER = "<!-- WORKSPACE CONTEXT START -->"
 WORKSPACE_END_MARKER = "<!-- WORKSPACE CONTEXT END -->"
 STAGES_START_MARKER = "<!-- STAGES START -->"
 STAGES_END_MARKER = "<!-- STAGES END -->"
+STAGE_PROGRESS_START_MARKER = "<!-- STAGE PROGRESS START -->"
+STAGE_PROGRESS_END_MARKER = "<!-- STAGE PROGRESS END -->"
+
+FALSY_ENV_VALUES: frozenset[str] = frozenset({"", "0", "false", "no", "off"})
 
 
 class WorkspaceIOError(RuntimeError):
-    """Raised when a workspace file/path operation fails I/O, encoding, or safety checks."""
+    """Raised when a workspace file/path operation fails I/O, encoding, permissions, or safety."""
 
 
 def normalise_newlines(text: str) -> str:
@@ -42,8 +48,48 @@ def _safe_resolve(path: Path) -> Path:
     """Resolve a path, converting OSError / symlink-loop RuntimeError to WorkspaceIOError."""
     try:
         return path.resolve()
-    except (OSError, RuntimeError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         raise WorkspaceIOError(f"Cannot resolve path {path}: {exc}") from exc
+
+
+def _safe_exists(path: Path) -> bool:
+    """Check path existence, converting PermissionError / unexpected OSError to WorkspaceIOError."""
+    try:
+        return path.exists()
+    except OSError as exc:
+        raise WorkspaceIOError(f"Cannot access {path}: {exc}") from exc
+
+
+def _safe_is_file(path: Path) -> bool:
+    """Check regular file, converting PermissionError / unexpected OSError to WorkspaceIOError."""
+    try:
+        return path.is_file()
+    except OSError as exc:
+        raise WorkspaceIOError(f"Cannot inspect {path}: {exc}") from exc
+
+
+def _safe_is_dir(path: Path) -> bool:
+    """Check directory, converting PermissionError / unexpected OSError to WorkspaceIOError."""
+    try:
+        return path.is_dir()
+    except OSError as exc:
+        raise WorkspaceIOError(f"Cannot inspect {path}: {exc}") from exc
+
+
+def _safe_iterdir(path: Path) -> list[Path]:
+    """List sorted directory entries, converting OSError / PermissionError to WorkspaceIOError."""
+    try:
+        return sorted(path.iterdir(), key=lambda p: p.name)
+    except OSError as exc:
+        raise WorkspaceIOError(f"Cannot list directory {path}: {exc}") from exc
+
+
+def _safe_stat_size(path: Path) -> int:
+    """Return byte size, converting OSError to WorkspaceIOError."""
+    try:
+        return path.stat().st_size
+    except OSError as exc:
+        raise WorkspaceIOError(f"Cannot stat {path}: {exc}") from exc
 
 
 def _safe_mkdir(path: Path) -> None:
@@ -63,15 +109,18 @@ def _safe_unlink(path: Path) -> None:
 
 
 def _is_symlink_or_junction(path: Path) -> bool:
-    """Return True if path is a symlink or Windows NTFS junction."""
-    if path.is_symlink():
-        return True
+    """Return True if path is a symlink or Windows NTFS junction, raising WorkspaceIOError on access errors."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError as exc:
+        raise WorkspaceIOError(f"Cannot inspect {path}: {exc}") from exc
     is_junction = getattr(os.path, "isjunction", None)
     if is_junction is not None:
         try:
             return bool(is_junction(path))
-        except OSError:
-            return False
+        except OSError as exc:
+            raise WorkspaceIOError(f"Cannot inspect {path}: {exc}") from exc
     return False
 
 
@@ -81,7 +130,7 @@ def read_text(source: Path | str) -> str:
     try:
         raw = path.read_bytes()
     except OSError as exc:
-        if isinstance(exc, IsADirectoryError) or path.is_dir():
+        if isinstance(exc, IsADirectoryError) or _safe_is_dir(path):
             raise WorkspaceIOError(f"Cannot read {path}: it is a directory, not a file.") from None
         raise WorkspaceIOError(f"Cannot read {path}: {exc}") from exc
 
@@ -100,31 +149,49 @@ def write_text(destination: Path | str, content: str) -> None:
     """Write UTF-8 text (no BOM) with LF-only newlines."""
     path = Path(destination)
     _safe_mkdir(path.parent)
-    if path.is_dir():
+    if _safe_is_dir(path):
         raise WorkspaceIOError(f"Cannot write {path}: it is a directory.")
     payload = normalise_newlines(content).encode("utf-8")
     try:
         path.write_bytes(payload)
     except OSError as exc:
-        if isinstance(exc, IsADirectoryError) or path.is_dir():
+        if isinstance(exc, IsADirectoryError) or _safe_is_dir(path):
             raise WorkspaceIOError(f"Cannot write {path}: it is a directory.") from None
         raise WorkspaceIOError(f"Cannot write {path}: {exc}") from exc
 
 
+def _is_windows_or_absolute_relpath(raw: str) -> bool:
+    """Return True if raw uses POSIX root, Windows drive/root prefixes, or native anchors."""
+    if not raw:
+        return False
+    if "\x00" in raw:
+        return True
+    if raw.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", raw):
+        return True
+    candidate = Path(raw)
+    return bool(
+        candidate.is_absolute()
+        or candidate.anchor
+        or candidate.drive
+        or candidate.root
+    )
+
+
 def resolve_within(root: Path, relative: str, flag: str) -> Path:
-    """Resolve a workspace-relative path, rejecting absolutes, '..', and escaping symlinks.
+    """Resolve a workspace-relative path, rejecting absolutes, drive prefixes, '..', and escaping symlinks.
 
     `root` must already be resolved by the caller.
     """
-    candidate = Path(relative)
+    if "\x00" in relative:
+        raise WorkspaceIOError(f"{flag} contains an invalid null byte in path '{relative!r}'.")
 
-    if candidate.is_absolute():
+    if _is_windows_or_absolute_relpath(relative):
         raise WorkspaceIOError(
             f"{flag} must stay inside the workspace root ({root}), "
-            f"but '{relative}' is an absolute path."
+            f"but '{relative}' is an absolute or rooted path."
         )
 
-    parts = [p for p in candidate.parts if p not in ("", ".")]
+    parts = [p for p in relative.replace("\\", "/").split("/") if p not in ("", ".")]
     if ".." in parts:
         raise WorkspaceIOError(
             f"{flag} must stay inside the workspace root ({root}), "
@@ -151,6 +218,14 @@ def resolve_within(root: Path, relative: str, flag: str) -> Path:
             f"{flag} resolves to {resolved}, outside the workspace root {root}."
         ) from None
     return resolved
+
+
+def _render_template(template: str, replacements: Mapping[str, str]) -> str:
+    """Substitute template placeholders in a single pass so replacement values never chain."""
+    if not replacements:
+        return template
+    pattern = re.compile("|".join(re.escape(k) for k in replacements))
+    return pattern.sub(lambda match: replacements[match.group(0)], template)
 
 
 PRESET_STAGES: dict[str, tuple[tuple[str, str, str, str, str], ...]] = {
@@ -185,6 +260,636 @@ PRESET_STAGES: dict[str, tuple[tuple[str, str, str, str, str], ...]] = {
     ),
 }
 
+STAGE_PLAYBOOKS: dict[str, dict[str, tuple[list[str], list[str], list[str], list[str]]]] = {
+    "01-intake": {
+        "zh": (
+            [
+                "- 检查 [brief.md](../../_workspace/brief.md) 中的交付目标、目标受众与范围边界。",
+                "- 盘点 [materials/](../../materials/) 现有原始文件与外部链接清单。",
+            ],
+            [
+                "1. 列出与核心问题直接相关的已收集素材及对应位置。",
+                "2. 标出缺失背景或需要合作方补充确认的问题清单，禁止自行脑补。",
+            ],
+            [
+                "- 在 `outputs/` 保存需求与素材盘点清单（如 `intake-summary.md`）。",
+                "- 将新增或调整的范围约束同步写入 [STATUS.md](../../STATUS.md)。",
+            ],
+            [
+                "- [ ] `_workspace/brief.md` 的交付物与受众信息已填写完整（无残留占位符）。",
+                "- [ ] 所有输入素材位置与缺失信息已在 `outputs/` 清单中显式列明。",
+            ],
+        ),
+        "en": (
+            [
+                "- Review deliverable target, audience, and scope exclusions in [brief.md](../../_workspace/brief.md).",
+                "- Inventory existing primary inputs inside [materials/](../../materials/).",
+            ],
+            [
+                "1. Catalog available sources alongside how each supports the core objective.",
+                "2. Record information gaps and questions for stakeholders without guessing missing details.",
+            ],
+            [
+                "- Save an intake inventory note in `outputs/` (e.g., `intake-summary.md`).",
+                "- Record updated boundaries or open questions in [STATUS.md](../../STATUS.md).",
+            ],
+            [
+                "- [ ] Deliverable format and target audience are concrete in `_workspace/brief.md`.",
+                "- [ ] Available materials and explicit information gaps are documented in `outputs/`.",
+            ],
+        ),
+    },
+    "02-research": {
+        "zh": (
+            [
+                "- 读取上阶段产出 [PREV_OUTPUTS_LINK] 与 [materials/](../../materials/) 一手资料。",
+                "- 核对 [style-guide.md](../../_workspace/style-guide.md) 中的事实引用与出处要求。",
+            ],
+            [
+                "1. 按主题提炼关键事实、指标与引用原话，保留可追溯路径或一手 URL。",
+                "2. 对来源之间相互矛盾或暂无数据支撑的要点显式标出 `[待核实]`。",
+            ],
+            [
+                "- 在 `outputs/` 保存结构化事实摘录表（如 `source-notes.md`）。",
+            ],
+            [
+                "- [ ] 每条事实与数据均附带 `materials/` 文件路径或明确出处。",
+                "- [ ] 未经交叉印证的推断已统一标记为 `[待核实]`，未混作确定结论。",
+            ],
+        ),
+        "en": (
+            [
+                "- Review upstream outputs under [PREV_OUTPUTS_LINK] and [materials/](../../materials/).",
+                "- Check citation rules in [style-guide.md](../../_workspace/style-guide.md).",
+            ],
+            [
+                "1. Extract verifiable facts, metrics, and primary quotes with exact file paths or URLs.",
+                "2. Flag conflicting sources or unsupported claims with `[UNVERIFIED]`.",
+            ],
+            [
+                "- Save structured source notes in `outputs/` (e.g., `source-notes.md`).",
+            ],
+            [
+                "- [ ] Every cited statistic or claim traces back to `materials/` or a primary link.",
+                "- [ ] Unverified points are explicitly marked `[UNVERIFIED]` rather than assumed.",
+            ],
+        ),
+    },
+    "03-draft": {
+        "zh": (
+            [
+                "- 汇总 [PREV_OUTPUTS_LINK] 的事实摘录与结构大纲。",
+                "- 对照 [brief.md](../../_workspace/brief.md) 与 [style-guide.md](../../_workspace/style-guide.md) 的受众语调约束。",
+            ],
+            [
+                "1. 遵循“核心结论与对比先行、细节依据随后”的结构完成完整初稿。",
+                "2. 全文保持专有名词与术语统一，每个核心论断附引用锚点。",
+            ],
+            [
+                "- 在 `outputs/` 保存完整初稿（如 `draft-v1.md`）。",
+            ],
+            [
+                "- [ ] 初稿覆盖范围边界内的全部核心主题，未出现偏题膨胀。",
+                "- [ ] 语调简洁克制，全部关键数据均有对应证据来源或 `[待核实]` 标记。",
+            ],
+        ),
+        "en": (
+            [
+                "- Load verified evidence from [PREV_OUTPUTS_LINK].",
+                "- Align tone and structure against [brief.md](../../_workspace/brief.md) and [style-guide.md](../../_workspace/style-guide.md).",
+            ],
+            [
+                "1. Write the complete draft leading with core conclusions before supporting detail.",
+                "2. Keep terminology uniform and attach traceable citations for all quantitative claims.",
+            ],
+            [
+                "- Save the complete draft in `outputs/` (e.g., `draft-v1.md`).",
+            ],
+            [
+                "- [ ] Draft covers every required deliverable element in `_workspace/brief.md`.",
+                "- [ ] Terminology is consistent and no unsupported claims are presented as settled fact.",
+            ],
+        ),
+    },
+    "04-review": {
+        "zh": (
+            [
+                "- 审查 [PREV_OUTPUTS_LINK] 中的全部初稿与引用材料。",
+            ],
+            [
+                "1. 逐项清理未解决的 `[待核实]` 条目，或将其显式写入交付风险与限制说明。",
+                "2. 核查全部内部链接、数据前后一致性与受众验收标准。",
+            ],
+            [
+                "- 在 `outputs/` 保存终审定稿（如 `final-deliverable.md`），将旧稿移入 `archive/`（经确认后）。",
+            ],
+            [
+                "- [ ] 不再存在未处理的阻断性 `[待核实]` 或自相矛盾数据。",
+                "- [ ] 工作区只读审计（`audit --strict`）全部通过，零断链与零幽灵进度。",
+            ],
+        ),
+        "en": (
+            [
+                "- Inspect draft deliverables under [PREV_OUTPUTS_LINK].",
+            ],
+            [
+                "1. Resolve or explicitly document remaining `[UNVERIFIED]` caveats in a limitations section.",
+                "2. Check cross-document consistency, relative links, and brief acceptance criteria.",
+            ],
+            [
+                "- Save the signed-off deliverable in `outputs/` (e.g., `final-deliverable.md`).",
+            ],
+            [
+                "- [ ] All blocking `[UNVERIFIED]` items are resolved or explicitly disclosed.",
+                "- [ ] Read-only workspace audit (`audit --strict`) exits 0 with zero broken links.",
+            ],
+        ),
+    },
+    "01-scope": {
+        "zh": (
+            [
+                "- 明确 [brief.md](../../_workspace/brief.md) 中的决策场景、读者角色与研究周期。",
+                "- 初步审阅 [materials/](../../materials/) 内的已有访谈或背景资料。",
+            ],
+            [
+                "1. 拆解 3~5 个必须回答的核心研究问题，并定义对应评判维度。",
+                "2. 明确一手证据准入门槛（例如：官方文档/实测数据优先于二手转述）。",
+            ],
+            [
+                "- 在 `outputs/` 输出研究范围与指标定义（如 `research-scope.md`）。",
+            ],
+            [
+                "- [ ] 核心研究问题与决策场景强绑定，避免泛泛罗列百科式问题。",
+                "- [ ] 评判维度可量化或可横向对比，并已写明一手证据标准。",
+            ],
+        ),
+        "en": (
+            [
+                "- Review decision context and target readers in [brief.md](../../_workspace/brief.md).",
+                "- Scan initial interviews or background notes in [materials/](../../materials/).",
+            ],
+            [
+                "1. Define 3-5 core research questions tied directly to stakeholder decisions.",
+                "2. Establish evidence standards prioritizing primary sources over secondary commentary.",
+            ],
+            [
+                "- Save scope and evaluation criteria under `outputs/` (e.g., `research-scope.md`).",
+            ],
+            [
+                "- [ ] Research questions map directly to clear decisions in `_workspace/brief.md`.",
+                "- [ ] Evaluation criteria are measurable or comparable, with clear provenance rules.",
+            ],
+        ),
+    },
+    "02-sources": {
+        "zh": (
+            [
+                "- 对照 [PREV_OUTPUTS_LINK] 的研究问题与 [materials/](../../materials/) 一手资料。",
+            ],
+            [
+                "1. 按对比维度收集、整理官方规范、调研访谈与基准数据，标明发布日期与来源类型。",
+                "2. 识别二手传闻或样本不足结论，统一标注 `[待核实]`。",
+            ],
+            [
+                "- 在 `outputs/` 产出带可追溯出处的证据索引表（如 `source-index.md`）。",
+            ],
+            [
+                "- [ ] 核心对比项均有至少一份可访问的一手来源或注明来源局限性。",
+                "- [ ] 一手实测与二手转述已明确区分，每条引用均附发布时间或版本号。",
+            ],
+        ),
+        "en": (
+            [
+                "- Load core research questions from [PREV_OUTPUTS_LINK] and files in [materials/](../../materials/).",
+            ],
+            [
+                "1. Catalog primary docs, interview transcripts, and benchmarks with dates and provenance.",
+                "2. Tag secondary claims or small-sample anecdotes explicitly as `[UNVERIFIED]`.",
+            ],
+            [
+                "- Save an indexed evidence matrix in `outputs/` (e.g., `source-index.md`).",
+            ],
+            [
+                "- [ ] Key comparison points cite at least one primary source or state known gaps.",
+                "- [ ] Primary vs secondary evidence is separated with publication dates noted.",
+            ],
+        ),
+    },
+    "03-synthesis": {
+        "zh": (
+            [
+                "- 基于 [PREV_OUTPUTS_LINK] 汇总的证据索引展开横向分析。",
+            ],
+            [
+                "1. 构建横向对比矩阵，提炼共性模式与核心分歧点。",
+                "2. 为每条关键发现主动补充反证、边界条件与适用前提，避免片面下结论。",
+            ],
+            [
+                "- 在 `outputs/` 保存对比矩阵与核心发现备忘录（如 `synthesis-matrix.md`）。",
+            ],
+            [
+                "- [ ] 每条核心发现均有对照数据或案例支撑，且已写出适用边界与反例。",
+                "- [ ] 尚未确认的推论仍保留 `[待核实]` 标记，未被包装成既成事实。",
+            ],
+        ),
+        "en": (
+            [
+                "- Read verified source logs in [PREV_OUTPUTS_LINK].",
+            ],
+            [
+                "1. Build structured comparison matrices highlighting key patterns and trade-offs.",
+                "2. Document counter-evidence, failure modes, and boundary conditions for each finding.",
+            ],
+            [
+                "- Save comparison matrices and synthesis memo in `outputs/` (e.g., `synthesis-matrix.md`).",
+            ],
+            [
+                "- [ ] Major findings cite supporting evidence and disclose counter-examples or limits.",
+                "- [ ] Open hypotheses remain explicitly tagged `[UNVERIFIED]`.",
+            ],
+        ),
+    },
+    "04-report": {
+        "zh": (
+            [
+                "- 整合 [PREV_OUTPUTS_LINK] 的综合发现与 [style-guide.md](../../_workspace/style-guide.md) 规范。",
+            ],
+            [
+                "1. 按“执行摘要 -> 对比矩阵 -> 建议与权衡 -> 限制与参考来源”组织最终研究报告。",
+                "2. 核对全部数字与引用链接，明确交代置信度与剩余待核实项。",
+            ],
+            [
+                "- 在 `outputs/` 保存最终决策研究报告（如 `final-report.md`）。",
+            ],
+            [
+                "- [ ] 执行摘要可在 3 分钟内清晰传达决策结论与推荐路径。",
+                "- [ ] 所有引用可回溯至 `materials/` 或明确参考链接，工作区审计零错误。",
+            ],
+        ),
+        "en": (
+            [
+                "- Consolidate findings from [PREV_OUTPUTS_LINK] per [style-guide.md](../../_workspace/style-guide.md).",
+            ],
+            [
+                "1. Structure report as Executive Summary -> Tradeoff Matrix -> Recommendations -> Limitations & Sources.",
+                "2. Cross-check all numbers, links, and explicit confidence levels.",
+            ],
+            [
+                "- Save final report under `outputs/` (e.g., `final-report.md`).",
+            ],
+            [
+                "- [ ] Executive summary states clear recommendations and concrete tradeoffs upfront.",
+                "- [ ] Every metric matches source index and strict workspace audit passes.",
+            ],
+        ),
+    },
+    "01-outline": {
+        "zh": (
+            [
+                "- 阅读 [brief.md](../../_workspace/brief.md) 与 [materials/](../../materials/) 原始思考笔记。",
+            ],
+            [
+                "1. 用 1~2 句话锁定本文单一核心论点（Thesis）与读者带走的明确收益。",
+                "2. 设计递进式章节大纲，并标注每节需要支撑的论据类型。",
+            ],
+            [
+                "- 在 `outputs/` 保存选题单与结构大纲（如 `outline.md`）。",
+            ],
+            [
+                "- [ ] 全文核心论点明确聚焦，不存在彼此竞争的多个主线。",
+                "- [ ] 章节顺序具有因果或对比递进逻辑，每节均列出了所需素材清单。",
+            ],
+        ),
+        "en": (
+            [
+                "- Check target reader & intent in [brief.md](../../_workspace/brief.md) and notes in [materials/](../../materials/).",
+            ],
+            [
+                "1. State the single core thesis and reader takeaway in one concise paragraph.",
+                "2. Map a logical section outline with planned proof points for each section.",
+            ],
+            [
+                "- Save angle and section outline in `outputs/` (e.g., `outline.md`).",
+            ],
+            [
+                "- [ ] Thesis is focused and non-redundant across sections.",
+                "- [ ] Each section specifies concrete examples or data needed from Stage 02.",
+            ],
+        ),
+    },
+    "04-edit": {
+        "zh": (
+            [
+                "- 审校 [PREV_OUTPUTS_LINK] 产出的完整初稿与 [style-guide.md](../../_workspace/style-guide.md)。",
+            ],
+            [
+                "1. 剔除空洞修辞与重复段落，检查术语译法全篇统一。",
+                "2. 核对全部引文出处与相对链接解析无误，形成可发布终稿。",
+            ],
+            [
+                "- 在 `outputs/` 保存定稿文案（如 `published-ready.md`）。",
+            ],
+            [
+                "- [ ] 删除所有无信息增量的口水套话，核心段落首句清晰传达论点。",
+                "- [ ] 所有数据引用、术语一致性和链接审计（`audit --strict`）全部通过。",
+            ],
+        ),
+        "en": (
+            [
+                "- Review draft in [PREV_OUTPUTS_LINK] against [style-guide.md](../../_workspace/style-guide.md).",
+            ],
+            [
+                "1. Cut redundant phrasing, sharpen lead sentences, and standardize terminology.",
+                "2. Verify every citation and link before finalizing publication copy.",
+            ],
+            [
+                "- Save publication-ready copy in `outputs/` (e.g., `published-ready.md`).",
+            ],
+            [
+                "- [ ] Filler prose trimmed; key claims backed by traceable evidence.",
+                "- [ ] Terminology is uniform and strict audit clears with exit code 0.",
+            ],
+        ),
+    },
+    "01-discovery": {
+        "zh": (
+            [
+                "- 梳理 [brief.md](../../_workspace/brief.md) 中的客户背景与 [materials/](../../materials/) 访谈/标书输入。",
+            ],
+            [
+                "1. 还原干系人核心痛点、成功验收标准与硬性约束（预算、周期、合规红线）。",
+                "2. 显式列清明确不做的边界（Out-of-Scope）并标出待客户确认问题。",
+            ],
+            [
+                "- 在 `outputs/` 输出现状盘点与范围边界备忘录（如 `discovery-brief.md`）。",
+            ],
+            [
+                "- [ ] 关键干系人诉求与硬约束已书面化，无口头隐含假设。",
+                "- [ ] In-Scope 与 Out-of-Scope 边界已写清且无歧义。",
+            ],
+        ),
+        "en": (
+            [
+                "- Inspect client inputs in [materials/](../../materials/) and baseline intent in [brief.md](../../_workspace/brief.md).",
+            ],
+            [
+                "1. Document stakeholder pain points, acceptance metrics, and non-negotiable constraints.",
+                "2. Explicitly list out-of-scope exclusions and open questions requiring client confirmation.",
+            ],
+            [
+                "- Save discovery summary in `outputs/` (e.g., `discovery-brief.md`).",
+            ],
+            [
+                "- [ ] Acceptance criteria and hard constraints are written without ambiguity.",
+                "- [ ] Explicit scope exclusions are documented for Stage 02 proposal framing.",
+            ],
+        ),
+    },
+    "02-proposal": {
+        "zh": (
+            [
+                "- 读取 [PREV_OUTPUTS_LINK] 盘点备忘录与交付边界。",
+            ],
+            [
+                "1. 设计备选对比方案并明确首选推荐理由、里程碑排期与双方分工（RACI）。",
+                "2. 列出核心交付风险、前置依赖与对应缓解预案。",
+            ],
+            [
+                "- 在 `outputs/` 输出方案建议书与里程碑计划（如 `proposal.md`）。",
+            ],
+            [
+                "- [ ] 方案包含明确里程碑验收标准与客户前置配合条件。",
+                "- [ ] 风险登记项均附带触发条件与具体缓解措施。",
+            ],
+        ),
+        "en": (
+            [
+                "- Review confirmed scope from [PREV_OUTPUTS_LINK].",
+            ],
+            [
+                "1. Propose clear option trade-offs, delivery milestones, and ownership split.",
+                "2. Identify delivery dependencies and concrete risk mitigations.",
+            ],
+            [
+                "- Save structured proposal in `outputs/` (e.g., `proposal.md`).",
+            ],
+            [
+                "- [ ] Proposal ties each milestone to tangible client deliverables and review gates.",
+                "- [ ] Dependencies, scope exclusions, and risk mitigations are stated explicitly.",
+            ],
+        ),
+    },
+    "03-execution": {
+        "zh": (
+            [
+                "- 按 [PREV_OUTPUTS_LINK] 已确认方案与 [style-guide.md](../../_workspace/style-guide.md) 开展交付物制作。",
+            ],
+            [
+                "1. 按里程碑分批产出客户交付件并存入本阶段 `outputs/`。",
+                "2. 每次客户评审后的变更要求或口径确认 MUST 同步记入 [STATUS.md](../../STATUS.md)。",
+            ],
+            [
+                "- 在 `outputs/` 产出阶段交付件与评审纪要。",
+            ],
+            [
+                "- [ ] 交付件严格对应提案范围且经过引用与格式校验。",
+                "- [ ] 所有范围变更与客户口头确认已在 `STATUS.md` 留痕。",
+            ],
+        ),
+        "en": (
+            [
+                "- Execute approved plan from [PREV_OUTPUTS_LINK] following [style-guide.md](../../_workspace/style-guide.md).",
+            ],
+            [
+                "1. Store milestone deliverables and review notes inside `outputs/`.",
+                "2. Log every scope change or stakeholder decision in [STATUS.md](../../STATUS.md).",
+            ],
+            [
+                "- Save deliverable artifacts and review logs in `outputs/`.",
+            ],
+            [
+                "- [ ] Deliverables satisfy proposal acceptance criteria and formatting standards.",
+                "- [ ] Stakeholder feedback and approved scope deltas are recorded in `STATUS.md`.",
+            ],
+        ),
+    },
+    "04-handoff": {
+        "zh": (
+            [
+                "- 汇集 [PREV_OUTPUTS_LINK] 全部最终交付物。",
+            ],
+            [
+                "1. 编写交付清单、日常运维/使用指引（Runbook）与未竟跟进项。",
+                "2. 经确认后归档历史中间版本至 `archive/` 并完成最终审计。",
+            ],
+            [
+                "- 在 `outputs/` 保存交接指南与验收签收单（如 `handoff-pack.md`）。",
+            ],
+            [
+                "- [ ] 接收方仅凭交付包与操作指引即可独立上手，不依赖历史口头交代。",
+                "- [ ] 验收确认项勾选完整，工作区 `audit --strict` 零错误通过。",
+            ],
+        ),
+        "en": (
+            [
+                "- Gather final deliverables from [PREV_OUTPUTS_LINK].",
+            ],
+            [
+                "1. Prepare handoff guide, operational runbook, and follow-up action items.",
+                "2. Archive superseded drafts under `archive/` and run final verification.",
+            ],
+            [
+                "- Save final handoff checklist and runbook in `outputs/` (e.g., `handoff-pack.md`).",
+            ],
+            [
+                "- [ ] Recipients can operate/maintain outputs using the handoff pack alone.",
+                "- [ ] Sign-off confirmation recorded and `audit --strict` exits 0.",
+            ],
+        ),
+    },
+    "01-inbox": {
+        "zh": (
+            [
+                "- 巡检 [materials/](../../materials/) 中新进入的原始笔记、剪藏与参考资料。",
+            ],
+            [
+                "1. 按主题归类去重，识别重复碎片与明显过时材料。",
+                "2. 为待整理条目打上来源时间与原始出处标注。",
+            ],
+            [
+                "- 在 `outputs/` 输出分拣清单（如 `triage-list.md`）。",
+            ],
+            [
+                "- [ ] 重复条目已标记合并，所有待入库资料均保留原始来源标注。",
+                "- [ ] 不具价值的临时碎片已标明待确认归档，未强行写入正式条目。",
+            ],
+        ),
+        "en": (
+            [
+                "- Review raw incoming notes and clippings placed in [materials/](../../materials/).",
+            ],
+            [
+                "1. Group items by topic, deduplicate overlaps, and flag outdated files.",
+                "2. Attach acquisition date and primary source attribution to each candidate.",
+            ],
+            [
+                "- Save inbox triage index in `outputs/` (e.g., `triage-list.md`).",
+            ],
+            [
+                "- [ ] Duplicates identified and every candidate retains source attribution.",
+                "- [ ] Outdated items flagged for archival rather than mixed into curated entries.",
+            ],
+        ),
+    },
+    "02-curate": {
+        "zh": (
+            [
+                "- 读取 [PREV_OUTPUTS_LINK] 分拣清单与 [style-guide.md](../../_workspace/style-guide.md)。",
+            ],
+            [
+                "1. 将零散信息提炼为结构化、高复用的概念条目与操作规范。",
+                "2. 校验条目间的交叉引用路径并核查关键事实出处，未核实处标 `[待核实]`。",
+            ],
+            [
+                "- 在 `outputs/` 保存待发布的结构化专题条目。",
+            ],
+            [
+                "- [ ] 每篇条目概念定义清晰、术语统一、结构可独立阅读。",
+                "- [ ] 全部交叉引用链接与出处已验证有效。",
+            ],
+        ),
+        "en": (
+            [
+                "- Process triaged candidates from [PREV_OUTPUTS_LINK] using [style-guide.md](../../_workspace/style-guide.md).",
+            ],
+            [
+                "1. Distill scattered notes into self-contained, evergreen knowledge entries.",
+                "2. Validate internal cross-references and source citations (`[UNVERIFIED]` where unconfirmed).",
+            ],
+            [
+                "- Save curated topic drafts in `outputs/`.",
+            ],
+            [
+                "- [ ] Entries use uniform terminology and are understandable standalone.",
+                "- [ ] Cross-references and source attributions have been verified.",
+            ],
+        ),
+    },
+    "03-publish": {
+        "zh": (
+            [
+                "- 检查 [PREV_OUTPUTS_LINK] 全部待发布条目。",
+            ],
+            [
+                "1. 更新知识库总索引目录，将已替代的旧版本条目（经确认后）归档至 `archive/`。",
+                "2. 执行 `audit --strict` 验证无断链、无过时孤儿节点、无未替换槽位。",
+            ],
+            [
+                "- 在 `outputs/` 更新发布索引（如 `knowledge-index.md`）。",
+            ],
+            [
+                "- [ ] 新条目均已从知识库索引可达，无悬空或失效交叉链接。",
+                "- [ ] `audit --strict` 返回退出码 0。",
+            ],
+        ),
+        "en": (
+            [
+                "- Review curated entries in [PREV_OUTPUTS_LINK].",
+            ],
+            [
+                "1. Refresh the central index and move superseded notes to `archive/` upon confirmation.",
+                "2. Run `audit --strict` to guarantee zero broken links and clean metadata.",
+            ],
+            [
+                "- Update the published catalog in `outputs/` (e.g., `knowledge-index.md`).",
+            ],
+            [
+                "- [ ] All curated entries are reachable from the published index with valid links.",
+                "- [ ] `audit --strict` exits 0.",
+            ],
+        ),
+    },
+}
+
+DEFAULT_PLAYBOOK: dict[str, tuple[list[str], list[str], list[str], list[str]]] = {
+    "zh": (
+        [
+            "- 阅读 [STATUS.md](../../STATUS.md) 与 [brief.md](../../_workspace/brief.md) 确认当前阶段输入与边界。",
+            "- 检查 [materials/](../../materials/) 与上游产出 [PREV_OUTPUTS_LINK]。",
+        ],
+        [
+            "1. 盘点本阶段所需事实依据与信息缺口，缺口处明确标出 `[待核实]`，不凭臆测补齐。",
+            "2. 按 [style-guide.md](../../_workspace/style-guide.md) 产出结构化成果并保留出处。",
+        ],
+        [
+            "- 将本阶段成果保存至 `outputs/` 目录（如 `deliverable.md`）。",
+            "- 更新 [STATUS.md](../../STATUS.md) 记录关键决策与产出路径。",
+        ],
+        [
+            "- [ ] 产出内容严格对齐 `_workspace/brief.md` 目标并可追溯至输入来源。",
+            "- [ ] 本阶段未留有未标记的猜测性结论或阻断缺口。",
+        ],
+    ),
+    "en": (
+        [
+            "- Read [STATUS.md](../../STATUS.md) and [brief.md](../../_workspace/brief.md) for current scope and constraints.",
+            "- Inspect relevant files under [materials/](../../materials/) and upstream outputs [PREV_OUTPUTS_LINK].",
+        ],
+        [
+            "1. Verify supporting inputs and explicitly mark unconfirmed points as `[UNVERIFIED]`.",
+            "2. Draft structured deliverables per [style-guide.md](../../_workspace/style-guide.md).",
+        ],
+        [
+            "- Save stage deliverables inside `outputs/` (e.g., `deliverable.md`).",
+            "- Update [STATUS.md](../../STATUS.md) with key decisions and output paths.",
+        ],
+        [
+            "- [ ] Deliverables trace to cited inputs or explicit `[UNVERIFIED]` tags.",
+            "- [ ] Output format aligns with `_workspace/brief.md` with no unflagged gaps.",
+        ],
+    ),
+}
+
 TOOL_TARGET_MAP: dict[str, str] = {
     "agents": "AGENTS.md",
     "claude": "CLAUDE.md",
@@ -215,6 +920,9 @@ ACTIVE_AGENT_INDICATORS: dict[str, tuple[str, ...]] = {
         "CLAUDECODE",
         "CLAUDE_CODE_ENTRYPOINT",
         "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_PROJECT_DIR",
+        "CLAUDE_SHELL",
+        "CLAUDE_ENTRYPOINT",
         "ANTHROPIC_CLAUDE_CODE",
     ),
     "cursor": (
@@ -222,12 +930,15 @@ ACTIVE_AGENT_INDICATORS: dict[str, tuple[str, ...]] = {
         "CURSOR_TRACE_ID",
         "CURSOR_SESSION_ID",
         "CURSOR_CLI",
+        "CURSOR_VERSION",
     ),
     "agents": (
         "ANTIGRAVITY_AGENT",
         "ANTIGRAVITY_CLI",
         "ANTIGRAVITY_SESSION",
         "ANTIGRAVITY_TRACE_ID",
+        "ANTIGRAVITY_APP_DATA_DIR",
+        "ANTIGRAVITY_PROJECT_ID",
         "CODEX_SANDBOX",
         "CODEX_THREAD_ID",
         "CODEX_CLI",
@@ -237,6 +948,8 @@ ACTIVE_AGENT_INDICATORS: dict[str, tuple[str, ...]] = {
     "gemini": (
         "GEMINI_CLI",
         "GEMINI_CODE_ASSIST",
+        "GEMINI_PROJECT_DIR",
+        "GEMINI_SYSTEM_MD",
         "GOOGLE_GEMINI_CLI",
     ),
     "copilot": (
@@ -253,7 +966,7 @@ ACTIVE_AGENT_PROCESS_PATTERNS: dict[str, tuple[str, ...]] = {
     "copilot": ("copilot",),
 }
 
-STAGE_SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+STAGE_SLUG_PATTERN = re.compile(r"^(?:\d+-)?(?:[a-z][a-z0-9_-]*[a-z0-9]|[a-z])$")
 STAGE_PREFIX_PATTERN = re.compile(r"^(\d+)-(.+)$")
 
 KNOWLEDGE_EXTENSIONS: frozenset[str] = frozenset({
@@ -300,14 +1013,21 @@ CODE_FILE_EXTENSIONS: frozenset[str] = frozenset({
 
 CODE_MANIFEST_FILES: tuple[str, ...] = (
     "pyproject.toml",
+    "requirements.txt",
+    "setup.py",
+    "Pipfile",
     "package.json",
+    "tsconfig.json",
     "go.mod",
     "Cargo.toml",
     "pom.xml",
     "build.gradle",
     "build.gradle.kts",
     "CMakeLists.txt",
+    "Makefile",
     "Dockerfile",
+    "docker-compose.yml",
+    "docker-compose.yaml",
 )
 
 INVENTORY_SKIP_DIRS: frozenset[str] = frozenset({
@@ -323,6 +1043,8 @@ INVENTORY_SKIP_DIRS: frozenset[str] = frozenset({
     ".pytest_cache",
     ".mypy_cache",
     ".ruff_cache",
+    ".next",
+    ".nuxt",
 })
 
 
@@ -341,9 +1063,9 @@ def _detect_ancestor_process_names() -> list[str]:
     while pid > 1 and pid not in seen and len(names) < 16:
         seen.add(pid)
         stat_path = Path(f"/proc/{pid}/stat")
-        if not stat_path.is_file():
-            break
         try:
+            if not stat_path.is_file():
+                break
             raw = stat_path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             break
@@ -375,18 +1097,23 @@ def detect_active_agents(env: Mapping[str, str] | None = None) -> list[tuple[str
 
     for agent, var_names in ACTIVE_AGENT_INDICATORS.items():
         for var in var_names:
-            val = env_map.get(var, "")
-            if val:
+            val = env_map.get(var, "").strip().lower()
+            if val not in FALSY_ENV_VALUES:
                 _add(agent, f"environment variable '{var}'")
                 break
 
-    term_prog = env_map.get("TERM_PROGRAM", "").lower()
+    term_prog = env_map.get("TERM_PROGRAM", "").strip().lower()
     if term_prog == "cursor":
         _add("cursor", "TERM_PROGRAM=cursor")
 
+    askpass_cursor_re = re.compile(
+        r"(?:^|[/\\\s-])(?:\.cursor(?:-server)?\b|cursor\.app\b|cursor\.exe\b|cursor-helper\b)"
+        r"|[/\\](?:applications|programs|opt|bin)[/\\]cursor[/\\\s.-]"
+        r"|[/\\]cursor[/\\][^/\\]*askpass"
+    )
     for var in ("VSCODE_GIT_ASKPASS_EXTRA_ARGS", "VSCODE_GIT_ASKPASS_MAIN"):
         lowered = env_map.get(var, "").lower()
-        if re.search(r"(?:^|[/\\\s-])\.?cursor(?:[-.\s/\\]|$)", lowered):
+        if askpass_cursor_re.search(lowered):
             _add("cursor", f"IDE marker '{var}' containing 'cursor'")
 
     for proc in _detect_ancestor_process_names():
@@ -398,14 +1125,19 @@ def detect_active_agents(env: Mapping[str, str] | None = None) -> list[tuple[str
 
 
 def detect_tool_signatures(target_dir: Path) -> dict[str, list[str]]:
-    """Return {tool_key: [existing signature paths]} for target_dir (read-only)."""
+    """Return {tool_key: [existing signature paths]} for target_dir safely (read-only)."""
     detected: dict[str, list[str]] = {}
     for tool, signatures in TOOL_SIGNATURES.items():
-        hits = [
-            sig
-            for sig in signatures
-            if ((target_dir / sig).is_file() if sig in FILE_ONLY_SIGNATURES else (target_dir / sig).exists())
-        ]
+        hits: list[str] = []
+        for sig in signatures:
+            raw = target_dir / sig
+            if _safe_exists(raw) or _is_symlink_or_junction(raw):
+                resolved = resolve_within(target_dir, sig, "--dir")
+                if sig in FILE_ONLY_SIGNATURES:
+                    if _safe_is_file(resolved):
+                        hits.append(sig)
+                elif _safe_is_dir(resolved):
+                    hits.append(sig)
         if hits:
             detected[tool] = hits
     return detected
@@ -416,7 +1148,7 @@ def _resolve_target_tools(
     target_dir: Path,
     env: Mapping[str, str] | None = None,
     *,
-    include_default_agents: bool = True,
+    include_existing_agents: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Resolve comma-separated tool keys, expanding 'auto' and 'current'."""
     raw_keys = [t.strip().lower() for t in tools_arg.split(",") if t.strip()]
@@ -427,20 +1159,22 @@ def _resolve_target_tools(
         active_pairs = detect_active_agents(env=env)
         active_keys = [agent for agent, _ in active_pairs]
         disk_keys = list(detect_tool_signatures(target_dir).keys()) if has_auto else []
-        prefix = ["agents"] if include_default_agents else []
-        auto_targets = list(dict.fromkeys(prefix + active_keys + disk_keys))
-        current_targets = list(dict.fromkeys(prefix + active_keys))
+        existing_agents = (
+            ["agents"]
+            if (include_existing_agents and _safe_is_file(resolve_within(target_dir, "AGENTS.md", "--dir")))
+            else []
+        )
+        auto_targets = list(dict.fromkeys(existing_agents + active_keys + disk_keys))
+        current_targets = list(dict.fromkeys(active_keys))
 
         if has_auto:
-            if not active_keys and not disk_keys:
-                if include_default_agents:
-                    print(
-                        "[NOTICE] '--tools auto' found no active agent or on-disk trace; "
-                        "only AGENTS.md is targeted.",
-                        file=sys.stderr,
-                    )
-            else:
+            if auto_targets:
                 print(f"[AUTO-DETECT] Expanded '--tools auto' to: {', '.join(auto_targets)}")
+            else:
+                print(
+                    "[NOTICE] '--tools auto' found no active runtime agent or on-disk tool traces.",
+                    file=sys.stderr,
+                )
 
         if has_current:
             current_display = ", ".join(current_targets) if current_targets else "(none)"
@@ -468,14 +1202,89 @@ def _ensure_mdc_frontmatter(text: str) -> str:
         for i in range(1, len(lines)):
             if lines[i].strip() == "---":
                 fm_lines = lines[1:i]
-                has_apply = any(
-                    re.match(r"^\s*alwaysApply\s*:", line) for line in fm_lines
-                )
+                updated_fm: list[str] = []
+                has_apply = False
+                for line in fm_lines:
+                    m = re.match(r"^(\s*alwaysApply\s*:)(.*)$", line)
+                    if m:
+                        has_apply = True
+                        val = m.group(2).strip().split("#", 1)[0].strip().lower()
+                        if val != "true":
+                            updated_fm.append(f"{m.group(1).rstrip()} true")
+                        else:
+                            updated_fm.append(line)
+                    else:
+                        updated_fm.append(line)
                 if not has_apply:
-                    fm_lines.append("alwaysApply: true")
-                    return "\n".join(["---", *fm_lines, *lines[i:]]) + ("\n" if text.endswith("\n") else "")
-                return text
+                    updated_fm.append("alwaysApply: true")
+                trailing = "\n" if text.endswith("\n") else ""
+                return "\n".join(["---", *updated_fm, *lines[i:]]) + trailing
     return f"---\nalwaysApply: true\n---\n\n{text.lstrip()}"
+
+
+def _has_valid_mdc_frontmatter(text: str) -> bool:
+    """Return True if .mdc text begins with valid YAML frontmatter enabling alwaysApply: true."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return False
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            for fm_line in lines[1:i]:
+                m = re.match(r"^\s*alwaysApply\s*:(.*)$", fm_line)
+                if m:
+                    val = m.group(1).strip().split("#", 1)[0].strip().lower()
+                    return val == "true"
+            return False
+    return False
+
+
+class _MarkerEvent(NamedTuple):
+    kind: str  # "start" or "end"
+    start_offset: int
+    end_offset: int
+
+
+def _find_marker_lines(
+    text: str,
+    start_marker: str,
+    end_marker: str,
+) -> list[_MarkerEvent]:
+    """Find standalone marker lines outside fenced code blocks."""
+    events: list[_MarkerEvent] = []
+    offset = 0
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for line in text.splitlines(keepends=True):
+        line_len = len(line)
+        m = re.match(r"^[ \t]*(`{3,}|~{3,})(.*)$", line.rstrip("\r\n"))
+        if m:
+            marker, info = m.group(1), m.group(2)
+            if not in_fence:
+                if marker[0] not in info:
+                    in_fence = True
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len and not info.strip():
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+        if not in_fence:
+            stripped = line.strip()
+            if stripped == start_marker:
+                events.append(_MarkerEvent("start", offset, offset + line_len))
+            elif stripped == end_marker:
+                events.append(_MarkerEvent("end", offset, offset + line_len))
+        offset += line_len
+
+    return events
+
+
+def _append_block_with_sep(prefix: str, block: str) -> str:
+    """Join content and block with at most one blank line between them."""
+    sep = "" if (not prefix or prefix.endswith("\n\n")) else ("\n" if prefix.endswith("\n") else "\n\n")
+    return prefix + sep + block
 
 
 def _plan_marker_section(
@@ -485,58 +1294,72 @@ def _plan_marker_section(
     section_content: str,
     is_mdc: bool = False,
 ) -> tuple[str, str]:
-    """Compute (action, new_content) for upserting a marker block without writing."""
+    """Compute (action, new_content) for upserting a marker block losslessly."""
     block = f"{start_marker}\n{section_content.strip()}\n{end_marker}\n"
     action = "update"
 
-    def _skip_eol(text: str, idx: int) -> int:
-        if idx < len(text) and text[idx] == "\r":
-            idx += 1
-        if idx < len(text) and text[idx] == "\n":
-            idx += 1
-        return idx
-
-    if file_path.exists():
+    if _safe_exists(file_path):
         content = read_text(file_path)
-        starts = content.count(start_marker)
-        ends = content.count(end_marker)
-        s = content.find(start_marker)
-        e = content.find(end_marker)
+        events = _find_marker_lines(content, start_marker, end_marker)
 
-        if starts == 1 and ends == 1 and s != -1 and e > s:
-            end_pos = _skip_eol(content, e + len(end_marker))
-            new_content = content[:s] + block + content[end_pos:]
-        elif starts == 1 and ends == 0:
-            new_content = content[:s] + block
-        elif starts == 0 and ends == 1:
-            end_pos = _skip_eol(content, e + len(end_marker))
-            new_content = block + content[end_pos:]
-        elif starts == 0 and ends == 0:
-            sep = "\n\n" if content and not content.endswith("\n\n") else ("\n" if content and not content.endswith("\n") else "")
-            new_content = content + sep + block
+        if not events:
+            new_content = _append_block_with_sep(content, block)
+        elif len(events) == 2 and events[0].kind == "start" and events[1].kind == "end":
+            new_content = content[: events[0].start_offset] + block + content[events[1].end_offset :]
         else:
-            parts: list[str] = []
-            inserted = False
-            pos = 0
-            while pos < len(content):
-                ns = content.find(start_marker, pos)
-                ne = content.find(end_marker, pos)
-                if ns == -1 and ne == -1:
-                    parts.append(content[pos:])
-                    break
-                if ne != -1 and (ns == -1 or ne < ns):
-                    parts.append(content[pos:ne])
-                    pos = _skip_eol(content, ne + len(end_marker))
+            # Lossless repair: keep all prose outside complete marker pairs; strip stray markers only.
+            open_starts: list[_MarkerEvent] = []
+            complete_pairs: list[tuple[int, int]] = []
+            stray_lines: list[tuple[int, int]] = []
+
+            for ev in events:
+                if ev.kind == "start":
+                    open_starts.append(ev)
+                else:
+                    if open_starts:
+                        st = open_starts.pop()
+                        complete_pairs.append((st.start_offset, ev.end_offset))
+                    else:
+                        stray_lines.append((ev.start_offset, ev.end_offset))
+            for st in open_starts:
+                stray_lines.append((st.start_offset, st.end_offset))
+
+            # Filter out nested ranges contained within an outer complete pair
+            complete_pairs.sort()
+            outer_pairs: list[tuple[int, int]] = []
+            for s, e in complete_pairs:
+                if outer_pairs and s >= outer_pairs[-1][0] and e <= outer_pairs[-1][1]:
                     continue
-                parts.append(content[pos:ns])
+                outer_pairs.append((s, e))
+
+            filtered_strays: list[tuple[int, int]] = [
+                (s, e)
+                for s, e in stray_lines
+                if not any(ps <= s and e <= pe for ps, pe in outer_pairs)
+            ]
+
+            edits: list[tuple[int, int, str]] = []
+            inserted = False
+            for s, e in outer_pairs:
                 if not inserted:
-                    parts.append(block)
+                    edits.append((s, e, block))
                     inserted = True
-                end_after = content.find(end_marker, ns + len(start_marker))
-                if end_after == -1:
-                    break
-                pos = _skip_eol(content, end_after + len(end_marker))
-            new_content = "".join(parts) if inserted else block + "".join(parts)
+                else:
+                    edits.append((s, e, ""))
+            for s, e in filtered_strays:
+                edits.append((s, e, ""))
+            edits.sort(key=lambda item: item[0])
+
+            pieces: list[str] = []
+            cursor = 0
+            for s, e, rep in edits:
+                pieces.append(content[cursor:s])
+                pieces.append(rep)
+                cursor = e
+            pieces.append(content[cursor:])
+            rebuilt = "".join(pieces)
+
+            new_content = rebuilt if inserted else _append_block_with_sep(rebuilt, block)
     else:
         new_content = block
         action = "create"
@@ -568,30 +1391,21 @@ def _plan_eject_marker_section(
     end_marker: str,
     is_mdc: bool = False,
 ) -> tuple[str, str, bool]:
-    """Compute (action, new_content, should_delete) for removing a marker block."""
-    if not file_path.is_file():
+    """Compute (action, new_content, should_delete) for removing a standalone marker block."""
+    if not _safe_is_file(file_path):
         return "skip", "", False
 
     content = read_text(file_path)
-    starts = content.count(start_marker)
-    ends = content.count(end_marker)
+    events = _find_marker_lines(content, start_marker, end_marker)
 
-    if starts == 0 and ends == 0:
+    if not events:
         return "skip", content, False
 
-    s = content.find(start_marker)
-    e = content.find(end_marker)
-    if starts != 1 or ends != 1 or e <= s:
+    if not (len(events) == 2 and events[0].kind == "start" and events[1].kind == "end"):
         return "corrupted", content, False
 
-    end_pos = e + len(end_marker)
-    if end_pos < len(content) and content[end_pos] == "\r":
-        end_pos += 1
-    if end_pos < len(content) and content[end_pos] == "\n":
-        end_pos += 1
-
-    before = content[:s].rstrip()
-    after = content[end_pos:].lstrip()
+    before = content[: events[0].start_offset].rstrip()
+    after = content[events[1].end_offset :].lstrip()
 
     if before and after:
         new_content = before + "\n\n" + after
@@ -622,23 +1436,20 @@ def _extract_marker_block(
     start_marker: str = WORKSPACE_START_MARKER,
     end_marker: str = WORKSPACE_END_MARKER,
 ) -> tuple[str, str]:
-    """Extract content between paired markers, returning ('none'|'corrupted'|'ok', body)."""
-    starts = text.count(start_marker)
-    ends = text.count(end_marker)
-    if starts == 0 and ends == 0:
+    """Extract content between standalone paired markers, returning ('none'|'corrupted'|'ok', body)."""
+    events = _find_marker_lines(text, start_marker, end_marker)
+    if not events:
         return "none", ""
-    s = text.find(start_marker)
-    e = text.find(end_marker)
-    if starts != 1 or ends != 1 or e <= s:
-        return "corrupted", ""
-    return "ok", text[s + len(start_marker) : e].strip()
+    if len(events) == 2 and events[0].kind == "start" and events[1].kind == "end":
+        return "ok", text[events[0].end_offset : events[1].start_offset].strip()
+    return "corrupted", ""
 
 
 def _load_asset_template(template_name: str) -> str:
     """Load a template from the sibling assets/templates directory."""
     script_dir = Path(__file__).resolve().parent
     template_path = script_dir.parent / "assets" / "templates" / template_name
-    if not template_path.is_file():
+    if not _safe_is_file(template_path):
         raise WorkspaceIOError(
             f"Template not found: {template_path}. "
             "Run this script from the skill root directory containing both 'scripts/' and 'assets/templates/'."
@@ -653,10 +1464,16 @@ def _format_stage_title(slug: str) -> str:
     return " ".join(part.capitalize() for part in re.split(r"[-_]+", body) if part) or slug
 
 
+def _sanitize_markdown_label(text: str) -> str:
+    """Strip newlines and square brackets from titles placed inside markdown links/tables."""
+    cleaned = re.sub(r"[\r\n]+", " ", text).strip()
+    return cleaned.replace("[", "(").replace("]", ")")
+
+
 def _render_stage_row(stage_dir: str, title: str, goal: str) -> str:
     """Render one markdown table row for the CONTEXT.md Stage Route table."""
-    safe_goal = goal.replace("|", "\\|").strip()
-    safe_title = title.replace("|", "\\|").strip()
+    safe_goal = _sanitize_markdown_label(goal).replace("|", "\\|")
+    safe_title = _sanitize_markdown_label(title).replace("|", "\\|")
     return f"| `{stage_dir}` | {safe_goal} | [{safe_title}](stages/{stage_dir}/CONTEXT.md) |"
 
 
@@ -665,18 +1482,19 @@ def _validate_stage_slug(raw_slug: str, flag: str) -> str:
     slug = raw_slug.strip().lower()
     if not slug or not STAGE_SLUG_PATTERN.match(slug):
         raise ValueError(
-            f"Invalid stage slug '{raw_slug}' for {flag}: use lowercase letters, digits, '-' or '_' only."
+            f"Invalid stage slug '{raw_slug}' for {flag}: use lowercase letters, digits, '-' or '_' "
+            "(optional leading 'NN-' prefix must precede a valid slug)."
         )
     return slug
 
 
 def _build_stage_specs_for_init(
     preset: str,
-    stages_arg: str,
+    stages_arg: str | None,
     lang: str,
 ) -> list[tuple[str, str, str]]:
     """Build list of (stage_dir, title, goal) for cmd_init."""
-    if not stages_arg.strip():
+    if stages_arg is None:
         specs: list[tuple[str, str, str]] = []
         for slug, zh_t, zh_g, en_t, en_g in PRESET_STAGES[preset]:
             specs.append((slug, en_t if lang == "en" else zh_t, en_g if lang == "en" else zh_g))
@@ -688,14 +1506,22 @@ def _build_stage_specs_for_init(
 
     specs = []
     seen_dirs: set[str] = set()
+    seen_nums: set[int] = set()
     next_num = 1
     for item in raw_items:
         slug = _validate_stage_slug(item, "--stages")
         m = STAGE_PREFIX_PATTERN.match(slug)
         if m:
+            num = int(m.group(1))
+            if num in seen_nums:
+                raise ValueError(f"Duplicate numeric stage prefix '{m.group(1)}-' in --stages.")
+            seen_nums.add(num)
             stage_dir = slug
-            next_num = max(next_num, int(m.group(1)) + 1)
+            next_num = max(next_num, num + 1)
         else:
+            while next_num in seen_nums:
+                next_num += 1
+            seen_nums.add(next_num)
             stage_dir = f"{next_num:02d}-{slug}"
             next_num += 1
         if stage_dir in seen_dirs:
@@ -711,19 +1537,52 @@ def _render_stage_context(
     stage_dir: str,
     title: str,
     goal: str,
-    next_hint: str,
+    next_stage_dir: str | None,
     lang: str,
+    *,
+    prev_stage_dir: str | None = None,
 ) -> str:
-    """Render stage CONTEXT.md from the zh/en template."""
+    """Render stage CONTEXT.md from zh/en template + domain-specific playbook."""
     tmpl_name = "stage-context-template.en.md" if lang == "en" else "stage-context-template.md"
     tmpl = _load_asset_template(tmpl_name)
     m = STAGE_PREFIX_PATTERN.match(stage_dir)
     stage_id = m.group(1) if m else stage_dir
-    rendered = tmpl.replace("[STAGE_ID]", stage_id)
-    rendered = rendered.replace("[STAGE_TITLE]", title)
-    rendered = rendered.replace("[STAGE_GOAL]", goal)
-    rendered = rendered.replace("[NEXT_STAGE_HINT]", next_hint)
-    return rendered
+
+    lang_key = "en" if lang == "en" else "zh"
+    inputs, process, outputs, quality_gate = STAGE_PLAYBOOKS.get(stage_dir, DEFAULT_PLAYBOOK)[lang_key]
+    prev_link = (
+        f"[{prev_stage_dir}/outputs/](../{prev_stage_dir}/outputs/)"
+        if prev_stage_dir
+        else "[materials/](../../materials/)"
+    )
+    rendered_inputs = [line.replace("[PREV_OUTPUTS_LINK]", prev_link) for line in inputs]
+
+    if next_stage_dir:
+        next_hint = (
+            f"Advance to [{next_stage_dir}/CONTEXT.md](../{next_stage_dir}/CONTEXT.md)"
+            if lang == "en"
+            else f"推进至下一阶段 [{next_stage_dir}/CONTEXT.md](../{next_stage_dir}/CONTEXT.md)"
+        )
+    else:
+        next_hint = (
+            "Final stage complete; mark [STATUS.md](../../STATUS.md) completed and run strict audit."
+            if lang == "en"
+            else "已到最后阶段；更新 [STATUS.md](../../STATUS.md) 为完成并执行 `audit --strict`。"
+        )
+
+    return _render_template(
+        tmpl,
+        {
+            "[STAGE_ID]": stage_id,
+            "[STAGE_TITLE]": title,
+            "[STAGE_GOAL]": goal,
+            "[STAGE_INPUTS]": "\n".join(rendered_inputs),
+            "[STAGE_PROCESS]": "\n".join(process),
+            "[STAGE_OUTPUTS]": "\n".join(outputs),
+            "[STAGE_QUALITY_GATE]": "\n".join(quality_gate),
+            "[NEXT_STAGE_HINT]": next_hint,
+        },
+    )
 
 
 def _write_if_allowed(
@@ -734,51 +1593,77 @@ def _write_if_allowed(
     label: str,
 ) -> None:
     """Write path unless it exists and force is False; reject directory collisions."""
-    if path.is_dir():
+    if _safe_is_dir(path):
         raise WorkspaceIOError(f"Cannot write {path}: it is a directory, not a file.")
-    if path.exists() and not force:
+    if _safe_exists(path) and not force:
         print(f"[SKIP] {label} already exists: {path}")
         return
     write_text(path, content)
     print(f"[CREATED] {label}: {path}")
 
 
+def _render_stage_progress_item(stage_dir: str, *, active: bool, lang: str) -> str:
+    """Render one checklist line for STATUS.md Stage Progress."""
+    if active:
+        label = "In progress" if lang == "en" else "进行中（当前活跃阶段）"
+    else:
+        label = "Pending" if lang == "en" else "待开始"
+    return f"- [ ] `{stage_dir}` — {label}"
+
+
 def cmd_init(args: argparse.Namespace) -> int:
-    """Initialize a staged knowledge workspace with L0/L1/L2 scaffolding."""
+    """Initialize a staged knowledge workspace with L0/L1/L2/L3 scaffolding."""
+    lang = getattr(args, "lang", "zh") or "zh"
+    stages_arg = getattr(args, "stages", None)
     try:
         stage_specs = _build_stage_specs_for_init(
             getattr(args, "preset", "general"),
-            getattr(args, "stages", ""),
-            getattr(args, "lang", "zh"),
+            stages_arg,
+            lang,
         )
     except ValueError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
 
     target_dir = _safe_resolve(Path(args.dir))
-    created_root = not target_dir.is_dir()
+    created_root = not _safe_is_dir(target_dir)
     _safe_mkdir(target_dir)
     if created_root:
         print(f"[NOTICE] Target directory did not exist; created: {target_dir}")
 
-    lang = getattr(args, "lang", "zh") or "zh"
     suffix = ".en.md" if lang == "en" else ".md"
-    ws_name = args.name or target_dir.name
+    raw_name = (args.name or "").strip()
+    raw_goal = (args.goal or "").strip()
+    ws_name = raw_name or target_dir.name
     default_goal = (
         "Structured multi-stage knowledge workspace"
         if lang == "en"
         else "多阶段非工程知识与交付工作区"
     )
-    goal = args.goal or default_goal
+    goal = raw_goal or default_goal
+    deliverable = (getattr(args, "deliverable", "") or "").strip()
+    audience = (getattr(args, "audience", "") or "").strip()
     force = bool(getattr(args, "force", False))
 
-    # Build directories safely within workspace root
     ws_meta_dir = resolve_within(target_dir, "_workspace", "--dir")
     materials_dir = resolve_within(target_dir, "materials", "--dir")
     archive_dir = resolve_within(target_dir, "archive", "--dir")
     stages_root = resolve_within(target_dir, "stages", "--dir")
     for directory in (ws_meta_dir, materials_dir, archive_dir, stages_root):
         _safe_mkdir(directory)
+
+    l0_file = resolve_within(target_dir, "CONTEXT.md", "--dir")
+    status_file = resolve_within(target_dir, "STATUS.md", "--dir")
+    brief_file = resolve_within(target_dir, "_workspace/brief.md", "--dir")
+    style_file = resolve_within(target_dir, "_workspace/style-guide.md", "--dir")
+
+    for core_file in (l0_file, status_file, brief_file, style_file):
+        if _safe_is_dir(core_file):
+            raise WorkspaceIOError(f"Cannot write {core_file}: it is a directory, not a file.")
+
+    # Guard against re-running init with a different preset on an already initialized workspace
+    existing_stage_dirs = [p.name for p in _safe_iterdir(stages_root) if _safe_is_dir(p)]
+    already_initialized = _safe_exists(l0_file) and bool(existing_stage_dirs) and not force
 
     _write_if_allowed(
         resolve_within(target_dir, "materials/.gitkeep", "--dir"),
@@ -793,93 +1678,87 @@ def cmd_init(args: argparse.Namespace) -> int:
         label="Archive keepfile",
     )
 
-    # Render L0 CONTEXT.md
     rows = "\n".join(_render_stage_row(sd, t, g) for sd, t, g in stage_specs)
     l0_tmpl = _load_asset_template(f"context-l0-template{suffix}")
-    l0_rendered = (
-        l0_tmpl.replace("[WORKSPACE_NAME]", ws_name)
-        .replace("[WORKSPACE_GOAL]", goal)
-        .replace("[STAGE_TABLE_ROWS]", rows)
+    l0_rendered = _render_template(
+        l0_tmpl,
+        {
+            "[WORKSPACE_NAME]": ws_name,
+            "[WORKSPACE_GOAL]": goal,
+            "[STAGE_TABLE_ROWS]": rows,
+        },
     )
-    _write_if_allowed(
-        resolve_within(target_dir, "CONTEXT.md", "--dir"),
-        l0_rendered,
-        force=force,
-        label="Root CONTEXT.md",
-    )
+    _write_if_allowed(l0_file, l0_rendered, force=force, label="Root CONTEXT.md")
 
-    # Render STATUS.md, brief.md, style-guide.md
     first_stage = stage_specs[0][0]
+    progress_items = "\n".join(
+        _render_stage_progress_item(sd, active=(idx == 0), lang=lang)
+        for idx, (sd, _, _) in enumerate(stage_specs)
+    )
     status_tmpl = _load_asset_template(f"status-template{suffix}")
-    status_rendered = status_tmpl.replace("[WORKSPACE_NAME]", ws_name).replace("[FIRST_STAGE]", first_stage)
-    _write_if_allowed(
-        resolve_within(target_dir, "STATUS.md", "--dir"),
-        status_rendered,
-        force=force,
-        label="STATUS.md",
+    status_rendered = _render_template(
+        status_tmpl,
+        {
+            "[WORKSPACE_NAME]": ws_name,
+            "[FIRST_STAGE]": first_stage,
+            "[STAGE_PROGRESS_ITEMS]": progress_items,
+        },
     )
+    _write_if_allowed(status_file, status_rendered, force=force, label="STATUS.md")
 
+    brief_replacements: dict[str, str] = {
+        "[WORKSPACE_NAME]": ws_name,
+        "[WORKSPACE_GOAL]": goal,
+    }
+    if deliverable:
+        brief_replacements["[FINAL_DELIVERABLE]"] = deliverable
+    if audience:
+        brief_replacements["[TARGET_AUDIENCE]"] = audience
     brief_tmpl = _load_asset_template(f"brief-template{suffix}")
-    brief_rendered = brief_tmpl.replace("[WORKSPACE_NAME]", ws_name).replace("[WORKSPACE_GOAL]", goal)
-    _write_if_allowed(
-        resolve_within(target_dir, "_workspace/brief.md", "--dir"),
-        brief_rendered,
-        force=force,
-        label="Brief",
-    )
+    brief_rendered = _render_template(brief_tmpl, brief_replacements)
+    _write_if_allowed(brief_file, brief_rendered, force=force, label="Brief")
 
     style_tmpl = _load_asset_template(f"style-guide-template{suffix}")
-    style_rendered = style_tmpl.replace("[WORKSPACE_NAME]", ws_name)
-    _write_if_allowed(
-        resolve_within(target_dir, "_workspace/style-guide.md", "--dir"),
-        style_rendered,
-        force=force,
-        label="Style guide",
-    )
+    style_rendered = _render_template(style_tmpl, {"[WORKSPACE_NAME]": ws_name})
+    _write_if_allowed(style_file, style_rendered, force=force, label="Style guide")
 
-    # Create stages/<stage_dir>/CONTEXT.md and outputs/.gitkeep
-    for idx, (stage_dir, title, s_goal) in enumerate(stage_specs):
-        stage_path = resolve_within(target_dir, f"stages/{stage_dir}", "--stages")
-        outputs_path = resolve_within(target_dir, f"stages/{stage_dir}/outputs", "--stages")
-        _safe_mkdir(stage_path)
-        _safe_mkdir(outputs_path)
-        _write_if_allowed(
-            resolve_within(target_dir, f"stages/{stage_dir}/outputs/.gitkeep", "--stages"),
-            "",
-            force=force,
-            label=f"Stage outputs keepfile ({stage_dir})",
+    if already_initialized:
+        print(
+            "[SKIP] Existing workspace stages detected without '--force'; "
+            "skipping preset stage creation (use 'add-stage' to append stages)."
         )
-
-        if idx + 1 < len(stage_specs):
-            next_dir = stage_specs[idx + 1][0]
-            next_hint = (
-                f"Advance to stages/{next_dir}/CONTEXT.md"
-                if lang == "en"
-                else f"推进至下一阶段 stages/{next_dir}/CONTEXT.md"
+    else:
+        for idx, (stage_dir, title, s_goal) in enumerate(stage_specs):
+            stage_path = resolve_within(target_dir, f"stages/{stage_dir}", "--stages")
+            outputs_path = resolve_within(target_dir, f"stages/{stage_dir}/outputs", "--stages")
+            _safe_mkdir(stage_path)
+            _safe_mkdir(outputs_path)
+            _write_if_allowed(
+                resolve_within(target_dir, f"stages/{stage_dir}/outputs/.gitkeep", "--stages"),
+                "",
+                force=force,
+                label=f"Stage outputs keepfile ({stage_dir})",
             )
-        else:
-            next_hint = (
-                "Final stage complete; mark STATUS.md as completed and run audit."
-                if lang == "en"
-                else "已到最后阶段；在 STATUS.md 标记完成并执行只读审计。"
+            prev_dir = stage_specs[idx - 1][0] if idx > 0 else None
+            next_dir = stage_specs[idx + 1][0] if idx + 1 < len(stage_specs) else None
+            stage_ctx_content = _render_stage_context(
+                stage_dir, title, s_goal, next_dir, lang, prev_stage_dir=prev_dir
             )
-
-        stage_ctx_content = _render_stage_context(stage_dir, title, s_goal, next_hint, lang)
-        _write_if_allowed(
-            resolve_within(target_dir, f"stages/{stage_dir}/CONTEXT.md", "--stages"),
-            stage_ctx_content,
-            force=force,
-            label=f"Stage context ({stage_dir})",
-        )
+            _write_if_allowed(
+                resolve_within(target_dir, f"stages/{stage_dir}/CONTEXT.md", "--stages"),
+                stage_ctx_content,
+                force=force,
+                label=f"Stage context ({stage_dir})",
+            )
 
     print(f"\n[SUCCESS] Workspace '{ws_name}' scaffolded with {len(stage_specs)} stage(s).")
     return 0
 
 
 def cmd_add_stage(args: argparse.Namespace) -> int:
-    """Add a numbered workflow stage directory and update root CONTEXT.md table."""
+    """Add a numbered workflow stage directory and update root CONTEXT.md & STATUS.md."""
     target_dir = _safe_resolve(Path(args.dir))
-    if not target_dir.is_dir():
+    if not _safe_is_dir(target_dir):
         print(f"[ERROR] Target directory does not exist: {target_dir}", file=sys.stderr)
         return 2
 
@@ -890,10 +1769,16 @@ def cmd_add_stage(args: argparse.Namespace) -> int:
         return 1
 
     stages_root = resolve_within(target_dir, "stages", "--dir")
-    _safe_mkdir(stages_root)
-
     context_file = resolve_within(target_dir, "CONTEXT.md", "--dir")
-    existing_l0_text = read_text(context_file) if context_file.is_file() else ""
+    status_file = resolve_within(target_dir, "STATUS.md", "--dir")
+
+    if _safe_is_dir(context_file):
+        raise WorkspaceIOError(f"Cannot update {context_file}: it is a directory, not a file.")
+    if _safe_is_dir(status_file):
+        raise WorkspaceIOError(f"Cannot update {status_file}: it is a directory, not a file.")
+
+    _safe_mkdir(stages_root)
+    existing_l0_text = read_text(context_file) if _safe_is_file(context_file) else ""
 
     lang_arg = getattr(args, "lang", None)
     if lang_arg in ("zh", "en"):
@@ -904,27 +1789,36 @@ def cmd_add_stage(args: argparse.Namespace) -> int:
         lang = "zh"
 
     m = STAGE_PREFIX_PATTERN.match(raw_slug)
+    prior_numbered_dirs: list[tuple[int, str]] = []
+    max_num = 0
+    for entry in _safe_iterdir(stages_root):
+        pm = STAGE_PREFIX_PATTERN.match(entry.name)
+        if pm:
+            num = int(pm.group(1))
+            max_num = max(max_num, num)
+            if _safe_is_dir(entry):
+                prior_numbered_dirs.append((num, entry.name))
+
     if m:
+        req_num = int(m.group(1))
+        for num, existing_dir in prior_numbered_dirs:
+            if num == req_num and existing_dir != raw_slug:
+                print(
+                    f"[ERROR] Stage numeric prefix '{req_num:02d}' collides with existing stage '{existing_dir}'.",
+                    file=sys.stderr,
+                )
+                return 1
         stage_dir = raw_slug
     else:
-        max_num = 0
-        for entry in stages_root.iterdir():
-            if entry.is_dir():
-                pm = STAGE_PREFIX_PATTERN.match(entry.name)
-                if pm:
-                    max_num = max(max_num, int(pm.group(1)))
         stage_dir = f"{max_num + 1:02d}-{raw_slug}"
 
-    title = args.title.strip() if getattr(args, "title", "").strip() else _format_stage_title(stage_dir)
+    raw_title = (getattr(args, "title", "") or "").strip()
+    raw_goal = (getattr(args, "goal", "") or "").strip()
+    title = _sanitize_markdown_label(raw_title) if raw_title else _format_stage_title(stage_dir)
     goal = (
-        args.goal.strip()
-        if getattr(args, "goal", "").strip()
+        _sanitize_markdown_label(raw_goal)
+        if raw_goal
         else (f"Execute {title} deliverables" if lang == "en" else f"完成 {title} 阶段输出与质量验收")
-    )
-    next_hint = (
-        "Record completed deliverables in STATUS.md and run audit."
-        if lang == "en"
-        else "在 STATUS.md 更新阶段产物记录，并运行只读审计检查。"
     )
 
     stage_path = resolve_within(target_dir, f"stages/{stage_dir}", "--name")
@@ -939,7 +1833,15 @@ def cmd_add_stage(args: argparse.Namespace) -> int:
         force=force,
         label=f"Stage outputs keepfile ({stage_dir})",
     )
-    stage_ctx_content = _render_stage_context(stage_dir, title, goal, next_hint, lang)
+    _curr_m = re.match(r"^(\d+)-", stage_dir)
+    _curr_num = int(_curr_m.group(1)) if _curr_m else None
+    _prior_stage_candidates = [
+        (n, d) for n, d in prior_numbered_dirs if _curr_num is not None and n < _curr_num
+    ]
+    _prev_stage_dir = max(_prior_stage_candidates)[1] if _prior_stage_candidates else None
+    stage_ctx_content = _render_stage_context(
+        stage_dir, title, goal, None, lang, prev_stage_dir=_prev_stage_dir
+    )
     _write_if_allowed(
         resolve_within(target_dir, f"stages/{stage_dir}/CONTEXT.md", "--name"),
         stage_ctx_content,
@@ -947,27 +1849,88 @@ def cmd_add_stage(args: argparse.Namespace) -> int:
         label=f"Stage context ({stage_dir})",
     )
 
-    if context_file.is_dir():
-        raise WorkspaceIOError(f"Cannot update {context_file}: it is a directory.")
-    if context_file.is_file():
+    # Advise if prior final stage Handoff still states it is the final stage
+    prior_candidates = [(n, d) for n, d in prior_numbered_dirs if d != stage_dir]
+    if prior_candidates:
+        _, prev_dir = max(prior_candidates)
+        prev_ctx = resolve_within(target_dir, f"stages/{prev_dir}/CONTEXT.md", "--dir")
+        if _safe_is_file(prev_ctx):
+            prev_text = read_text(prev_ctx)
+            if "Final stage complete" in prev_text or "已到最后阶段" in prev_text:
+                print(
+                    f"[NOTICE] Prior stage '{prev_dir}' Handoff still says it is the final stage; "
+                    f"link its Handoff forward to [{stage_dir}/CONTEXT.md](../{stage_dir}/CONTEXT.md).",
+                    file=sys.stderr,
+                )
+
+    if _safe_is_file(context_file):
         marker_state, block = _extract_marker_block(
             existing_l0_text, STAGES_START_MARKER, STAGES_END_MARKER
         )
+        stage_link = f"stages/{stage_dir}/CONTEXT.md"
+        new_row = _render_stage_row(stage_dir, title, goal)
         if marker_state == "ok":
-            stage_link = f"stages/{stage_dir}/CONTEXT.md"
-            if stage_link not in block:
-                new_row = _render_stage_row(stage_dir, title, goal)
-                updated_block = f"{block}\n{new_row}" if block else new_row
-                _upsert_marker_section(
-                    context_file,
-                    STAGES_START_MARKER,
-                    STAGES_END_MARKER,
-                    updated_block,
-                )
+            table_header = (
+                "| Stage | Goal | Stage Context |\n| --- | --- | --- |"
+                if lang == "en"
+                else "| 阶段 | 目标 | 阶段入口 |\n| --- | --- | --- |"
+            )
+            if not block.strip():
+                updated_block = f"{table_header}\n{new_row}"
+                _upsert_marker_section(context_file, STAGES_START_MARKER, STAGES_END_MARKER, updated_block)
                 print(f"[UPDATED] Stage route in CONTEXT.md: {stage_dir}")
-        elif marker_state == "corrupted":
+            elif stage_link in block:
+                if force:
+                    new_lines = [
+                        (new_row if stage_link in line else line)
+                        for line in block.splitlines()
+                    ]
+                    _upsert_marker_section(
+                        context_file, STAGES_START_MARKER, STAGES_END_MARKER, "\n".join(new_lines)
+                    )
+                    print(f"[UPDATED] Stage route row in CONTEXT.md: {stage_dir}")
+            else:
+                base_block = block if "|" in block else table_header
+                updated_block = f"{base_block}\n{new_row}"
+                _upsert_marker_section(context_file, STAGES_START_MARKER, STAGES_END_MARKER, updated_block)
+                print(f"[UPDATED] Stage route in CONTEXT.md: {stage_dir}")
+        elif marker_state == "none":
+            print(
+                f"[WARN] CONTEXT.md lacks {STAGES_START_MARKER} / {STAGES_END_MARKER} markers; "
+                f"add a link to 'stages/{stage_dir}/CONTEXT.md' manually so audit passes.",
+                file=sys.stderr,
+            )
+        else:
             print(
                 f"[WARN] Skipped updating CONTEXT.md Stage Route: corrupted {STAGES_START_MARKER} / {STAGES_END_MARKER} markers.",
+                file=sys.stderr,
+            )
+
+    if _safe_is_file(status_file):
+        status_text = read_text(status_file)
+        st_state, st_block = _extract_marker_block(
+            status_text, STAGE_PROGRESS_START_MARKER, STAGE_PROGRESS_END_MARKER
+        )
+        if st_state == "ok":
+            if f"`{stage_dir}`" not in st_block:
+                item = _render_stage_progress_item(stage_dir, active=False, lang=lang)
+                updated_progress = f"{st_block}\n{item}" if st_block else item
+                _upsert_marker_section(
+                    status_file,
+                    STAGE_PROGRESS_START_MARKER,
+                    STAGE_PROGRESS_END_MARKER,
+                    updated_progress,
+                )
+                print(f"[UPDATED] Stage progress in STATUS.md: {stage_dir}")
+        elif st_state == "none":
+            print(
+                f"[WARN] STATUS.md lacks {STAGE_PROGRESS_START_MARKER} / {STAGE_PROGRESS_END_MARKER} markers; "
+                f"add '`{stage_dir}`' to Stage Progress manually.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"[WARN] Skipped updating STATUS.md Stage Progress: corrupted {STAGE_PROGRESS_START_MARKER} / {STAGE_PROGRESS_END_MARKER} markers.",
                 file=sys.stderr,
             )
 
@@ -992,14 +1955,15 @@ def build_pointer_content(
     lang: str,
 ) -> str:
     """Render a lightweight pointer block referencing root CONTEXT.md and STATUS.md."""
+    rel_ctx_raw = os.path.relpath(context_file, dest_file.parent).replace("\\", "/")
     if tool == "claude":
-        return "@CONTEXT.md"
+        return f"@{rel_ctx_raw}"
     if tool == "gemini":
-        return "@./CONTEXT.md"
+        if "/" not in rel_ctx_raw and not rel_ctx_raw.startswith("."):
+            return f"@./{rel_ctx_raw}"
+        return f"@{rel_ctx_raw}"
 
-    rel_ctx = _format_md_destination(
-        os.path.relpath(context_file, dest_file.parent).replace("\\", "/")
-    )
+    rel_ctx = _format_md_destination(rel_ctx_raw)
     rel_status = _format_md_destination(
         os.path.relpath(status_file, dest_file.parent).replace("\\", "/")
     )
@@ -1016,10 +1980,35 @@ def build_pointer_content(
     )
 
 
+def _detect_l0_language(ctx_text: str) -> str:
+    """Infer workspace language robustly from L0 template structural cues (resilient to lone foreign nouns)."""
+    zh_cues = ("## 目录导览", "## 阶段路由", "## 核心工作区规则", "| 阶段 | 目标 |")
+    en_cues = ("## Where Things Live", "## Stage Route", "## Core Workspace Rules", "| Stage | Goal |")
+    if any(cue in ctx_text for cue in zh_cues):
+        return "zh"
+    if any(cue in ctx_text for cue in en_cues):
+        return "en"
+    cjk_chars = sum(1 for ch in ctx_text if "\u4e00" <= ch <= "\u9fff")
+    alpha_chars = sum(1 for ch in ctx_text if ch.isascii() and ch.isalpha())
+    return "zh" if cjk_chars > max(8, alpha_chars // 4) else "en"
+
+
+def _validate_target_ancestors(target_dir: Path, rel_path: str) -> None:
+    """Reject regular-file ancestor collisions cleanly before dry-run planning or writing."""
+    parts = [p for p in rel_path.replace("\\", "/").split("/") if p]
+    curr = target_dir
+    for part in parts[:-1]:
+        curr = curr / part
+        if _safe_is_file(curr):
+            raise WorkspaceIOError(
+                f"Cannot create parent directory {curr}: path exists as a regular file."
+            )
+
+
 def cmd_detect(args: argparse.Namespace) -> int:
     """Report which AI tools a workspace shows evidence of using (read-only)."""
     target_dir = _safe_resolve(Path(args.dir))
-    if not target_dir.is_dir():
+    if not _safe_is_dir(target_dir):
         print(f"[ERROR] Target directory does not exist: {target_dir}", file=sys.stderr)
         return 2
 
@@ -1063,9 +2052,9 @@ def cmd_detect(args: argparse.Namespace) -> int:
                 "before running 'link'.",
                 file=sys.stderr,
             )
-        if getattr(args, "fail_if_empty", False):
+        if getattr(args, "fail_if_empty", False) and not active_keys:
             return 1
-        suggested = list(dict.fromkeys(["agents"] + active_keys)) if active_keys else []
+        suggested = list(dict.fromkeys(active_keys))
     else:
         print(f"\n[SUCCESS] Found traces of {len(detected)} tool(s): {', '.join(detected)}")
         print("Evidence only, not consent: confirm target subset with the user before linking.")
@@ -1080,20 +2069,38 @@ def cmd_detect(args: argparse.Namespace) -> int:
 def cmd_link(args: argparse.Namespace) -> int:
     """Mount lightweight workspace context pointers into confirmed AI tool files."""
     target_dir = _safe_resolve(Path(args.dir))
-    if not target_dir.is_dir():
+    if not _safe_is_dir(target_dir):
         print(f"[ERROR] Target directory does not exist: {target_dir}", file=sys.stderr)
         return 2
 
-    raw_ctx = target_dir / "CONTEXT.md"
+    if not any(tok.strip() for tok in args.tools.split(",")):
+        print("[ERROR] No tool targets specified in --tools.", file=sys.stderr)
+        return 1
+
+    selected_tools, unknown_tools = _resolve_target_tools(
+        args.tools, target_dir, include_existing_agents=True
+    )
+    if unknown_tools:
+        for tool in unknown_tools:
+            print(
+                f"[ERROR] Unknown tool key: '{tool}'. Supported: {', '.join(TOOL_TARGET_MAP)}",
+                file=sys.stderr,
+            )
+        return 1
+
+    if not selected_tools:
+        print("[ERROR] No tool context file was selected.", file=sys.stderr)
+        return 1
+
     context_file = resolve_within(target_dir, "CONTEXT.md", "--dir")
-    if context_file.is_dir():
+    if _safe_is_dir(context_file):
         raise WorkspaceIOError(f"Cannot inspect {context_file}: it is a directory, not a file.")
 
     status_file = resolve_within(target_dir, "STATUS.md", "--dir")
     strict = bool(getattr(args, "strict", False))
 
     lang = "en"
-    if not context_file.exists():
+    if not _safe_exists(context_file):
         msg = "CONTEXT.md does not exist in workspace; linked pointers will not resolve until init runs."
         if strict:
             print(f"[FAIL] Linking aborted due to --strict flag: {msg}", file=sys.stderr)
@@ -1101,18 +2108,20 @@ def cmd_link(args: argparse.Namespace) -> int:
         print(f"[WARN] {msg}", file=sys.stderr)
     else:
         ctx_text = read_text(context_file)
-        lang = "zh" if contains_cjk(ctx_text) else "en"
+        lang = _detect_l0_language(ctx_text)
 
-    selected_tools, unknown_tools = _resolve_target_tools(args.tools, target_dir)
-    linked_count = 0
-
+    # Pre-validate every destination path and parent directory before touching disk
+    resolved_targets: list[tuple[str, str, Path]] = []
     for tool in selected_tools:
-        if tool not in TOOL_TARGET_MAP:
-            continue
         rel_path = TOOL_TARGET_MAP[tool]
+        _validate_target_ancestors(target_dir, rel_path)
         dest_file = resolve_within(target_dir, rel_path, "--tools")
-        if dest_file.is_dir():
+        if _safe_is_dir(dest_file):
             raise WorkspaceIOError(f"Cannot write {dest_file}: it is a directory, not a file.")
+        resolved_targets.append((tool, rel_path, dest_file))
+
+    linked_count = 0
+    for tool, rel_path, dest_file in resolved_targets:
         is_mdc = rel_path.endswith(".mdc")
         pointer_body = build_pointer_content(
             tool, dest_file, target_dir, context_file, status_file, lang
@@ -1126,7 +2135,7 @@ def cmd_link(args: argparse.Namespace) -> int:
                 pointer_body,
                 is_mdc,
             )
-            before = dest_file.stat().st_size if dest_file.is_file() else 0
+            before = _safe_stat_size(dest_file) if _safe_is_file(dest_file) else 0
             after = len(planned.encode("utf-8"))
             print(f"[DRY-RUN] would {action} {dest_file} ({before} -> {after} bytes, {after - before:+d})")
         else:
@@ -1139,23 +2148,6 @@ def cmd_link(args: argparse.Namespace) -> int:
             )
             print(f"[{'CREATED' if action == 'create' else 'UPDATED'}] tool pointer: {dest_file}")
         linked_count += 1
-
-    for tool in unknown_tools:
-        print(
-            f"[ERROR] Unknown tool key: '{tool}'. Supported: {', '.join(TOOL_TARGET_MAP)}",
-            file=sys.stderr,
-        )
-
-    if linked_count == 0:
-        print("[ERROR] No tool context file was linked.", file=sys.stderr)
-        return 1
-
-    if unknown_tools:
-        print(
-            f"\n[FAIL] Linked {linked_count} file(s), but {len(unknown_tools)} tool key(s) were rejected.",
-            file=sys.stderr,
-        )
-        return 1
 
     if getattr(args, "dry_run", False):
         print(
@@ -1172,26 +2164,45 @@ def cmd_link(args: argparse.Namespace) -> int:
 def cmd_unlink(args: argparse.Namespace) -> int:
     """Safely remove managed workspace pointer blocks from specified tool files."""
     target_dir = _safe_resolve(Path(args.dir))
-    if not target_dir.is_dir():
+    if not _safe_is_dir(target_dir):
         print(f"[ERROR] Target directory does not exist: {target_dir}", file=sys.stderr)
         return 2
 
+    if not any(tok.strip() for tok in args.tools.split(",")):
+        print("[ERROR] No tool targets specified in --tools.", file=sys.stderr)
+        return 1
+
     selected_tools, unknown_tools = _resolve_target_tools(
-        args.tools, target_dir, include_default_agents=False
+        args.tools, target_dir, include_existing_agents=False
     )
+    if unknown_tools:
+        for tool in unknown_tools:
+            print(
+                f"[ERROR] Unknown tool key: '{tool}'. Supported: {', '.join(TOOL_TARGET_MAP)}",
+                file=sys.stderr,
+            )
+        return 1
+
+    # Pre-validate all targets before mutating any file
+    resolved_targets: list[tuple[str, Path, Path]] = []
+    for tool in selected_tools:
+        rel_path = TOOL_TARGET_MAP[tool]
+        logical_file = target_dir.joinpath(*rel_path.split("/"))
+        raw = logical_file
+        if _safe_exists(raw) or _is_symlink_or_junction(raw):
+            dest_file = resolve_within(target_dir, rel_path, "--tools")
+            if _safe_is_dir(dest_file):
+                raise WorkspaceIOError(f"Cannot unlink {dest_file}: it is a directory, not a file.")
+        else:
+            dest_file = resolve_within(target_dir, rel_path, "--tools")
+        resolved_targets.append((rel_path, logical_file, dest_file))
 
     unlinked_count = 0
-    for tool in selected_tools:
-        if tool not in TOOL_TARGET_MAP:
-            continue
-        rel_path = TOOL_TARGET_MAP[tool]
-        dest_file = resolve_within(target_dir, rel_path, "--tools")
+    dry_run = bool(getattr(args, "dry_run", False))
+    for rel_path, logical_file, dest_file in resolved_targets:
         is_mdc = rel_path.endswith(".mdc")
-
-        if dest_file.is_dir():
-            raise WorkspaceIOError(f"Cannot unlink {dest_file}: it is a directory, not a file.")
-        if not dest_file.exists():
-            print(f"[SKIP] target file does not exist: {dest_file}")
+        if not _safe_exists(dest_file):
+            print(f"[SKIP] target file does not exist: {logical_file}")
             continue
 
         action, cleaned_content, should_delete = _plan_eject_marker_section(
@@ -1202,22 +2213,24 @@ def cmd_unlink(args: argparse.Namespace) -> int:
         )
 
         if action == "skip":
-            print(f"[SKIP] no workspace context markers found in: {dest_file}")
+            print(f"[SKIP] no workspace context markers found in: {logical_file}")
             continue
 
         if action == "corrupted":
             print(
-                f"[WARN] Skipped {dest_file}: unpaired or corrupted boundary markers "
+                f"[WARN] Skipped {logical_file}: unpaired or corrupted boundary markers "
                 f"({WORKSPACE_START_MARKER} / {WORKSPACE_END_MARKER}).",
                 file=sys.stderr,
             )
             continue
 
-        if getattr(args, "dry_run", False):
+        logical_is_symlink = _is_symlink_or_junction(logical_file)
+        if dry_run:
             if should_delete:
-                print(f"[DRY-RUN] would delete {dest_file} (no custom user content remains)")
+                target_display = logical_file if logical_is_symlink else dest_file
+                print(f"[DRY-RUN] would delete {target_display} (no custom user content remains)")
             else:
-                before_size = dest_file.stat().st_size
+                before_size = _safe_stat_size(dest_file)
                 after_size = len(cleaned_content.encode("utf-8"))
                 print(
                     f"[DRY-RUN] would update {dest_file} "
@@ -1225,30 +2238,31 @@ def cmd_unlink(args: argparse.Namespace) -> int:
                 )
         else:
             if should_delete:
-                _safe_unlink(dest_file)
-                print(f"[DELETED] empty tool pointer file: {dest_file}")
-                parent = dest_file.parent
-                while parent != target_dir and target_dir in parent.parents:
+                if logical_is_symlink:
+                    # Only remove the workspace symlink itself; never delete the target or user directory
+                    _safe_unlink(logical_file)
+                    print(f"[DELETED] symlinked tool pointer: {logical_file}")
+                else:
+                    _safe_unlink(dest_file)
+                    print(f"[DELETED] empty tool pointer file: {dest_file}")
+                # Only prune empty non-symlink ancestor dirs along the logical relative path inside target_dir
+                parts = rel_path.split("/")[:-1]
+                for depth in range(len(parts), 0, -1):
+                    ancestor = target_dir.joinpath(*parts[:depth])
+                    if _is_symlink_or_junction(ancestor):
+                        break
+                    if not _safe_is_dir(ancestor):
+                        break
                     try:
-                        parent.rmdir()
+                        ancestor.rmdir()
                     except OSError:
                         break
-                    parent = parent.parent
             else:
                 write_text(dest_file, cleaned_content)
                 print(f"[UPDATED] stripped workspace pointer from: {dest_file}")
         unlinked_count += 1
 
-    for tool in unknown_tools:
-        print(
-            f"[ERROR] Unknown tool key: '{tool}'. Supported: {', '.join(TOOL_TARGET_MAP)}",
-            file=sys.stderr,
-        )
-
-    if unknown_tools:
-        return 1
-
-    if getattr(args, "dry_run", False):
+    if dry_run:
         print(f"\n[SUCCESS] Preview complete: {unlinked_count} file(s) would be cleaned.")
     else:
         print(f"\n[SUCCESS] Successfully unlinked workspace pointers from {unlinked_count} file(s).")
@@ -1260,44 +2274,84 @@ _MD_LINK_RE = re.compile(
     r'(<[^<>\n]+>|(?:[^\s()<>]|\\.|(?:\((?:[^\s()<>]|\\.)*\)))+)'
     r'(?:[ \t]+(?:"[^"\n]*"|\'[^\'\n]*\'|\([^)\n]*\)))?[ \t]*\)'
 )
-_AT_IMPORT_RE = re.compile(r"(?m)^[ \t]*@(\S+\.(?:md|mdc))[ \t]*$", re.IGNORECASE)
+_REF_DEF_RE = re.compile(
+    r'(?m)^[ \t]{0,3}\[(?:[^\[\]\n]|\\.)+\]:[ \t]*(<[^<>\n]+>|[^\s\n]+)'
+)
+_AT_IMPORT_RE = re.compile(r"(?m)^[ \t]*@([^\s]+[/\\.][^\s]*)[ \t]*$")
 _PLACEHOLDER_RE = re.compile(r"\[([A-Z0-9_]{3,})\]")
+_MD_ESCAPE_RE = re.compile(r'\\([!"#$%&\'()*+,\-./:;<=>?@\[\\\]^_`{|}~])')
 
 
 def _strip_fenced_code_blocks(text: str) -> str:
-    """Drop CommonMark fenced code block bodies so snippets are not audited as links."""
+    """Drop CommonMark fenced code block bodies (outside HTML comments) before link scanning."""
     out: list[str] = []
     in_fence = False
     fence_char = ""
     fence_len = 0
+    in_html_comment = False
+
     for line in text.splitlines():
-        m = re.match(r"^[ \t]*(`{3,}|~{3,})(.*)$", line)
-        if m:
-            marker, info = m.group(1), m.group(2)
-            if not in_fence:
-                if not (marker[0] == "`" and "`" in info):
+        if not in_fence:
+            if in_html_comment:
+                if "-->" in line:
+                    in_html_comment = False
+                    _, after = line.split("-->", 1)
+                    out.append(after)
+                else:
+                    out.append("")
+                continue
+
+            # If a single-line or opening HTML comment appears without code backticks shielding it
+            m = re.match(r"^[ \t]*(`{3,}|~{3,})(.*)$", line)
+            if m:
+                marker, info = m.group(1), m.group(2)
+                if marker[0] not in info:
                     in_fence = True
                     fence_char = marker[0]
                     fence_len = len(marker)
                     continue
-            elif marker[0] == fence_char and len(marker) >= fence_len and not info.strip():
-                in_fence = False
-                fence_char = ""
-                fence_len = 0
-                continue
-        if not in_fence:
+
+            # Track multi-line HTML comments outside inline code spans
+            stripped_inline_check = _strip_inline_code_spans_single_line(line)
+            if "<!--" in stripped_inline_check:
+                last_open = stripped_inline_check.rfind("<!--")
+                last_close = stripped_inline_check.rfind("-->")
+                if last_close < last_open:
+                    in_html_comment = True
             out.append(line)
+        else:
+            m = re.match(r"^[ \t]*(`{3,}|~{3,})(.*)$", line)
+            if m:
+                marker, info = m.group(1), m.group(2)
+                if marker[0] == fence_char and len(marker) >= fence_len and not info.strip():
+                    in_fence = False
+                    fence_char = ""
+                    fence_len = 0
+                    continue
+
     return "\n".join(out)
 
 
+def _strip_inline_code_spans_single_line(line: str) -> str:
+    """Remove inline backtick spans within a single line."""
+    return re.sub(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)", "", line)
+
+
 def _strip_inline_code_spans(text: str) -> str:
-    """Remove inline backtick code spans without letting unclosed backticks cross paragraphs."""
-    paragraphs = re.split(r"(\r?\n[ \t]*\r?\n)", text)
+    """Remove inline backtick code spans without crossing paragraph or heading boundaries."""
+    chunks = re.split(r"(\r?\n[ \t]*\r?\n|\r?\n(?=#{1,6}[ \t]))", text)
     pattern = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.DOTALL)
     return "".join(
         part if i % 2 == 1 else pattern.sub("", part)
-        for i, part in enumerate(paragraphs)
+        for i, part in enumerate(chunks)
     )
+
+
+def _strip_html_comments_outside_code(text: str) -> str:
+    """Strip inline code spans first so `<!--` in backticks never swallows following prose, then strip HTML comments."""
+    no_fences = _strip_fenced_code_blocks(text)
+    no_inline = _strip_inline_code_spans(no_fences)
+    return re.sub(r"<!--.*?-->", "", no_inline, flags=re.DOTALL)
 
 
 def _estimate_tokens(text: str) -> int:
@@ -1309,95 +2363,214 @@ def _estimate_tokens(text: str) -> int:
 
 def _find_unresolved_placeholders(text: str) -> list[str]:
     """Return template-shaped [UPPER_SNAKE] tokens while ignoring prose like [TODO]."""
-    cleaned = _strip_fenced_code_blocks(text)
-    cleaned = _strip_inline_code_spans(cleaned)
+    cleaned = _strip_non_audited_prose(text)
     tokens = _PLACEHOLDER_RE.findall(cleaned)
     return list(dict.fromkeys(t for t in tokens if "_" in t and len(t) >= 6))
 
 
-def _check_workspace_links(file_path: Path, text: str, target_dir: Path) -> tuple[list[str], list[str]]:
-    """Verify markdown links and @import targets stay within target_dir.
+def _strip_non_audited_prose(text: str) -> str:
+    """Drop fenced code blocks, inline code spans, and HTML comments cleanly."""
+    return _strip_html_comments_outside_code(text)
 
-    Returns (errors, resolved_rel_targets).
+
+def _strip_fences_and_comments(text: str) -> str:
+    """Drop fenced code blocks and HTML comments outside code spans while keeping inline code intact."""
+    no_fences = _strip_fenced_code_blocks(text)
+    return re.sub(
+        r"(`+)(?!`)(?:(?!\r?\n[ \t]*\r?\n|\r?\n#{1,6}[ \t]).)+?(?<!`)\1(?!`)|<!--.*?-->",
+        lambda m: m.group(0) if m.group(1) is not None else "",
+        no_fences,
+        flags=re.DOTALL,
+    )
+
+
+def _validate_relative_dest(
+    file_path: Path,
+    raw_dest: str,
+    target_dir: Path,
+    rel_display: str,
+    *,
+    kind: str,
+    require_file: bool = False,
+) -> tuple[str | None, str | None]:
+    """Resolve one markdown link or @import destination within target_dir.
+
+    Returns (error_message_or_none, resolved_posix_rel_path_or_none).
     """
+    unescaped = _MD_ESCAPE_RE.sub(r"\1", raw_dest.strip())
+    if kind == "link":
+        unescaped = unescaped.split("#", 1)[0].split("?", 1)[0]
+    decoded = urllib.parse.unquote(unescaped)
+    if not decoded:
+        return None, None
+    if "\x00" in decoded:
+        return f"{rel_display}: {kind} '{raw_dest}' contains an invalid null byte.", None
+    if "\\" in decoded:
+        return f"{rel_display}: {kind} '{raw_dest}' uses backslash '\\'; use POSIX '/'.", None
+    if _is_windows_or_absolute_relpath(decoded):
+        label = f"@{raw_dest}" if kind == "import" else raw_dest
+        return f"{rel_display}: {kind} '{label}' must be workspace-relative, not absolute.", None
+
+    try:
+        resolved = (file_path.parent / decoded).resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        label = f"@{raw_dest}" if kind == "import" else raw_dest
+        return f"{rel_display}: cannot resolve {kind} '{label}': {exc}", None
+
+    try:
+        rel_resolved = resolved.relative_to(target_dir).as_posix()
+    except ValueError:
+        label = f"@{raw_dest}" if kind == "import" else raw_dest
+        return f"{rel_display}: {kind} '{label}' escapes workspace root ({target_dir}).", None
+
+    if require_file:
+        if not _safe_is_file(resolved):
+            return (
+                f"{rel_display}: broken @import target '{raw_dest}' (expected at {resolved}).",
+                None,
+            )
+    else:
+        if not _safe_exists(resolved):
+            return (
+                f"{rel_display}: broken {kind} target '{raw_dest}' (expected at {resolved}).",
+                None,
+            )
+
+    return None, rel_resolved
+
+
+def _check_workspace_links(file_path: Path, text: str, target_dir: Path) -> tuple[list[str], list[str]]:
+    """Verify inline links, reference links, and @imports resolve within target_dir."""
     errors: list[str] = []
     seen_rel_targets: list[str] = []
-    cleaned = _strip_fenced_code_blocks(text)
-    cleaned = re.sub(r"<!--.*?-->", "", cleaned, flags=re.DOTALL)
-    cleaned_links = _strip_inline_code_spans(cleaned)
+    cleaned_links = _strip_non_audited_prose(text)
     rel_display = os.path.relpath(file_path, target_dir).replace("\\", "/")
 
+    # 1. Inline markdown links & Reference link definitions
+    raw_targets: list[str] = []
     for match in _MD_LINK_RE.finditer(cleaned_links):
-        raw_target = match.group(1).strip()
+        raw_targets.append(match.group(1).strip())
+    for match in _REF_DEF_RE.finditer(cleaned_links):
+        raw_targets.append(match.group(1).strip())
+
+    for raw_target in raw_targets:
         if raw_target.startswith("<") and raw_target.endswith(">"):
             raw_target = raw_target[1:-1].strip()
         if not raw_target or raw_target.startswith("#"):
             continue
-        if any(ch in raw_target for ch in ("{", "}", "[", "]")):
+        if re.fullmatch(r"\{\{[^}]*\}\}|\{[A-Za-z0-9_.-]+\}", raw_target):
             continue
         if re.match(r"^(?:https?|mailto|tel|data):", raw_target, re.IGNORECASE):
             continue
 
-        path_part = urllib.parse.unquote(raw_target.split("#", 1)[0].split("?", 1)[0])
-        if not path_part:
-            continue
-        if path_part.startswith("/") or Path(path_part).is_absolute():
-            errors.append(
-                f"{rel_display}: link '{raw_target}' must be workspace-relative, not absolute."
-            )
-            continue
-
-        try:
-            resolved = (file_path.parent / path_part).resolve()
-        except (OSError, RuntimeError) as exc:
-            errors.append(f"{rel_display}: cannot resolve link '{raw_target}': {exc}")
-            continue
-        try:
-            rel_resolved = resolved.relative_to(target_dir).as_posix()
-        except ValueError:
-            errors.append(f"{rel_display}: link '{raw_target}' escapes workspace root ({target_dir}).")
-            continue
-        if not resolved.exists():
-            errors.append(f"{rel_display}: broken link target '{raw_target}' (expected at {resolved}).")
-        else:
+        err, rel_resolved = _validate_relative_dest(
+            file_path, raw_target, target_dir, rel_display, kind="link", require_file=False
+        )
+        if err:
+            errors.append(err)
+        elif rel_resolved:
             seen_rel_targets.append(rel_resolved)
 
+    # 2. Standalone @import lines
     for raw_imp in _AT_IMPORT_RE.findall(cleaned_links):
-        imp_path = urllib.parse.unquote(raw_imp.strip())
-        if imp_path.startswith("/") or Path(imp_path).is_absolute():
-            errors.append(
-                f"{rel_display}: import '@{raw_imp}' must be workspace-relative, not absolute."
-            )
-            continue
-
-        try:
-            resolved = (file_path.parent / imp_path).resolve()
-        except (OSError, RuntimeError) as exc:
-            errors.append(f"{rel_display}: cannot resolve import '@{raw_imp}': {exc}")
-            continue
-        try:
-            rel_resolved = resolved.relative_to(target_dir).as_posix()
-        except ValueError:
-            errors.append(f"{rel_display}: import '@{raw_imp}' escapes workspace root ({target_dir}).")
-            continue
-        if not resolved.is_file():
-            errors.append(f"{rel_display}: broken @import target '{raw_imp}' (expected at {resolved}).")
-        else:
+        err, rel_resolved = _validate_relative_dest(
+            file_path, raw_imp.strip(), target_dir, rel_display, kind="import", require_file=True
+        )
+        if err:
+            errors.append(err)
+        elif rel_resolved:
             seen_rel_targets.append(rel_resolved)
 
     return errors, seen_rel_targets
 
 
+def _audit_status_consistency(
+    status_text: str,
+    target_dir: Path,
+    actual_stages: set[str],
+    errors: list[str],
+    warnings: list[str],
+) -> None:
+    """Verify STATUS.md cold-start handoff fields and prevent ghost-progress claims."""
+    stripped_status = _strip_fences_and_comments(status_text)
+
+    if not re.search(r"(?im)^##\s+.*(?:current\s+active\s+stage|当前活跃阶段)", stripped_status):
+        warnings.append("STATUS.md is missing 'Current Active Stage' section.")
+    if not re.search(r"(?im)^##\s+.*(?:next\s+concrete\s+action|下一步(?:具体动作)?)", stripped_status):
+        warnings.append("STATUS.md is missing 'Next Concrete Action' section.")
+
+    active_m = re.search(r"(?im)^[ \t]*-[ \t]*Active stage:[ \t]*`([^`\n]+)`", stripped_status)
+    stage_ctx_m = re.search(r"(?im)^[ \t]*-[ \t]*Stage context:[ \t]*\[[^\]]*\]\(([^)\n]+)\)", stripped_status)
+    working_status_m = re.search(r"(?im)^[ \t]*-[ \t]*Working status:[ \t]*`([^`\n]+)`", stripped_status)
+
+    active_slug: str | None = None
+    if active_m:
+        active_slug = active_m.group(1).strip()
+        if actual_stages and active_slug not in actual_stages:
+            errors.append(
+                f"STATUS.md: Active stage '{active_slug}' does not match any directory under stages/."
+            )
+    else:
+        warnings.append("STATUS.md does not declare '- Active stage: `<slug>`'.")
+
+    if active_slug and stage_ctx_m:
+        ctx_target = stage_ctx_m.group(1).strip()
+        expected = f"stages/{active_slug}/CONTEXT.md"
+        if ctx_target != expected:
+            errors.append(
+                f"STATUS.md: Stage context link '{ctx_target}' disagrees with Active stage '{active_slug}'."
+            )
+
+    progress_stages: set[str] = set()
+    completed_stages: list[str] = []
+    for m in re.finditer(r"(?im)^[ \t]*-[ \t]*\[([ xX])\][ \t]*`([^`\n]+)`", stripped_status):
+        checked = m.group(1).lower() == "x"
+        slug = m.group(2).strip()
+        progress_stages.add(slug)
+        if checked:
+            completed_stages.append(slug)
+
+    for done_slug in completed_stages:
+        if done_slug not in actual_stages:
+            errors.append(
+                f"STATUS.md: completed stage '{done_slug}' does not exist under stages/ (ghost progress)."
+            )
+            continue
+        outputs_dir = resolve_within(target_dir, f"stages/{done_slug}/outputs", "--dir")
+        deliverables = []
+        if _safe_is_dir(outputs_dir):
+            deliverables = [
+                p for p in _safe_iterdir(outputs_dir)
+                if not p.name.startswith(".") and (_safe_is_file(p) or _safe_is_dir(p))
+            ]
+        if not deliverables:
+            errors.append(
+                f"STATUS.md: stage '{done_slug}' is marked [x] complete, but stages/{done_slug}/outputs/ "
+                "contains zero deliverable files (ghost progress)."
+            )
+
+    if working_status_m and working_status_m.group(1).strip().lower() == "completed":
+        uncompleted = [s for s in sorted(actual_stages) if s not in completed_stages]
+        if uncompleted:
+            warnings.append(
+                f"STATUS.md declares Working status 'completed', but stage(s) lack [x]: {', '.join(uncompleted)}."
+            )
+
+    for stage_slug in sorted(actual_stages):
+        if progress_stages and stage_slug not in progress_stages:
+            warnings.append(f"STATUS.md Stage Progress omits existing stage '{stage_slug}'.")
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
-    """Audit workspace L0/L1/L2 files, links, stage gates, pointers, and budgets (read-only)."""
+    """Audit workspace L0/L1/L2 files, STATUS.md, links, stage contracts, pointers, and budgets (read-only)."""
     target_dir = _safe_resolve(Path(args.dir))
-    if not target_dir.is_dir():
+    if not _safe_is_dir(target_dir):
         print(f"[ERROR] Target directory does not exist: {target_dir}", file=sys.stderr)
         return 2
 
     errors: list[str] = []
     warnings: list[str] = []
-    audited_files = 0
+    workspace_files = 0
     max_l0_lines = getattr(args, "max_l0_lines", 120)
     max_stage_lines = getattr(args, "max_stage_lines", 120)
     max_tokens = getattr(args, "max_tokens", 3000)
@@ -1406,16 +2579,26 @@ def cmd_audit(args: argparse.Namespace) -> int:
     raw_ctx = target_dir / "CONTEXT.md"
     ctx_file = resolve_within(target_dir, "CONTEXT.md", "--dir")
     ctx_links_targets: list[str] = []
+    ctx_exists = False
     lang = "en"
 
-    if ctx_file.is_dir():
+    if _safe_is_dir(ctx_file):
         raise WorkspaceIOError(f"Cannot inspect {ctx_file}: it is a directory, not a file.")
-    if ctx_file.exists():
+    if _safe_exists(ctx_file):
         ctx_text = read_text(ctx_file)
-        audited_files += 1
-        lang = "zh" if contains_cjk(ctx_text) else "en"
+        ctx_exists = True
+        workspace_files += 1
+        lang = _detect_l0_language(ctx_text)
         link_errs, ctx_links_targets = _check_workspace_links(ctx_file, ctx_text, target_dir)
         errors.extend(link_errs)
+
+        stages_marker_state, _ = _extract_marker_block(
+            ctx_text, STAGES_START_MARKER, STAGES_END_MARKER
+        )
+        if stages_marker_state == "corrupted":
+            errors.append(
+                f"CONTEXT.md: unpaired or corrupted Stage Route markers ({STAGES_START_MARKER} / {STAGES_END_MARKER})."
+            )
 
         placeholders = _find_unresolved_placeholders(ctx_text)
         if placeholders:
@@ -1436,63 +2619,78 @@ def cmd_audit(args: argparse.Namespace) -> int:
     else:
         errors.append("CONTEXT.md not found (workspace L0 entry is missing).")
 
-    # 2. STATUS.md & _workspace/*.md
-    raw_status = target_dir / "STATUS.md"
-    status_file = resolve_within(target_dir, "STATUS.md", "--dir")
-    if status_file.is_dir():
-        raise WorkspaceIOError(f"Cannot inspect {status_file}: it is a directory, not a file.")
-    if status_file.exists():
-        status_text = read_text(status_file)
-        audited_files += 1
-        link_errs, _ = _check_workspace_links(status_file, status_text, target_dir)
-        errors.extend(link_errs)
-        placeholders = _find_unresolved_placeholders(status_text)
-        if placeholders:
-            warnings.append(
-                f"STATUS.md contains unresolved placeholder(s): {', '.join(f'[{p}]' for p in placeholders)}."
-            )
-        est_tokens = _estimate_tokens(status_text)
-        if max_tokens > 0 and est_tokens > max_tokens:
-            warnings.append(f"STATUS.md estimated at ~{est_tokens} tokens (budget: {max_tokens}).")
-    elif _is_symlink_or_junction(raw_status):
-        errors.append(f"STATUS.md: broken symlink target ({status_file}).")
-    else:
-        warnings.append("STATUS.md not found (cold-start handoff status file missing).")
-
-    for meta_rel in ("_workspace/brief.md", "_workspace/style-guide.md"):
-        raw_meta = target_dir / meta_rel
-        if raw_meta.exists() or _is_symlink_or_junction(raw_meta):
-            meta_file = resolve_within(target_dir, meta_rel, "--dir")
-            if meta_file.is_dir():
-                errors.append(f"{meta_rel}: expected a file, found a directory.")
-            elif meta_file.exists():
-                meta_text = read_text(meta_file)
-                audited_files += 1
-                link_errs, _ = _check_workspace_links(meta_file, meta_text, target_dir)
+    # 2. _workspace/*.md baseline docs
+    raw_ws_meta = target_dir / "_workspace"
+    if _safe_exists(raw_ws_meta) or _is_symlink_or_junction(raw_ws_meta):
+        ws_meta_dir = resolve_within(target_dir, "_workspace", "--dir")
+        if not _safe_is_dir(ws_meta_dir):
+            errors.append("_workspace: expected a directory.")
+        else:
+            for required_meta in ("brief.md", "style-guide.md"):
+                raw_req = ws_meta_dir / required_meta
+                if not (_safe_exists(raw_req) or _is_symlink_or_junction(raw_req)):
+                    warnings.append(f"_workspace/{required_meta} not found (L1 workspace baseline incomplete).")
+            for entry in _safe_iterdir(ws_meta_dir):
+                rel_entry = f"_workspace/{entry.name}"
+                resolved_entry = resolve_within(target_dir, rel_entry, "--dir")
+                if _safe_is_dir(resolved_entry):
+                    if entry.name.endswith(".md"):
+                        raise WorkspaceIOError(f"Cannot read {resolved_entry}: it is a directory, not a file.")
+                    continue
+                if entry.suffix.lower() != ".md":
+                    continue
+                if not _safe_exists(resolved_entry):
+                    errors.append(f"{rel_entry}: broken symlink target ({resolved_entry}).")
+                    continue
+                meta_text = read_text(resolved_entry)
+                workspace_files += 1
+                link_errs, _ = _check_workspace_links(resolved_entry, meta_text, target_dir)
                 errors.extend(link_errs)
                 placeholders = _find_unresolved_placeholders(meta_text)
                 if placeholders:
                     warnings.append(
-                        f"{meta_rel} contains unresolved placeholder(s): {', '.join(f'[{p}]' for p in placeholders)}."
+                        f"{rel_entry} contains unresolved placeholder(s): {', '.join(f'[{p}]' for p in placeholders)}."
                     )
-            else:
-                errors.append(f"{meta_rel}: broken symlink target ({meta_file}).")
+                m_tokens = _estimate_tokens(meta_text)
+                if max_tokens > 0 and m_tokens > max_tokens:
+                    warnings.append(f"{rel_entry} estimated at ~{m_tokens} tokens (budget: {max_tokens}).")
+    else:
+        warnings.append("_workspace/ directory not found (missing L1 brief and style guide).")
 
-    # 3. Stages directories and stage CONTEXT.md contracts
+    # 3. Stages directories, required sections, outputs/*.md links, and L0 link verification
+    actual_stages: set[str] = set()
     raw_stages = target_dir / "stages"
-    if raw_stages.exists() or _is_symlink_or_junction(raw_stages):
+    if _safe_exists(raw_stages) or _is_symlink_or_junction(raw_stages):
         stages_dir = resolve_within(target_dir, "stages", "--dir")
-        if stages_dir.is_dir():
-            for stage_entry in sorted(stages_dir.iterdir(), key=lambda p: p.name):
-                if not stage_entry.is_dir():
-                    continue
+        if _is_symlink_or_junction(raw_stages) and not _safe_exists(stages_dir):
+            errors.append(f"stages: broken symlink target ({stages_dir}).")
+        elif not _safe_is_dir(stages_dir):
+            errors.append("stages: expected a directory, found a regular file.")
+        else:
+            stage_children = _safe_iterdir(stages_dir)
+            dir_entries = []
+            for child in stage_children:
+                if _is_symlink_or_junction(child):
+                    resolved_child = resolve_within(target_dir, f"stages/{child.name}", "--dir")
+                    if not _safe_exists(resolved_child):
+                        errors.append(f"stages/{child.name}: broken symlink target ({resolved_child}).")
+                        continue
+                    if _safe_is_dir(resolved_child):
+                        dir_entries.append(child)
+                elif _safe_is_dir(child):
+                    dir_entries.append(child)
+
+            if not dir_entries:
+                warnings.append("stages/ directory contains zero stage subdirectories.")
+
+            for stage_entry in dir_entries:
+                actual_stages.add(stage_entry.name)
                 stage_rel = f"stages/{stage_entry.name}/CONTEXT.md"
                 raw_stage_ctx = target_dir / stage_rel
                 stage_ctx = resolve_within(target_dir, stage_rel, "--dir")
-                if stage_ctx.is_dir():
-                    errors.append(f"{stage_rel}: expected a file, found a directory.")
-                    continue
-                if not stage_ctx.exists():
+                if _safe_is_dir(stage_ctx):
+                    raise WorkspaceIOError(f"Cannot inspect {stage_ctx}: it is a directory, not a file.")
+                if not _safe_exists(stage_ctx):
                     if _is_symlink_or_junction(raw_stage_ctx):
                         errors.append(f"{stage_rel}: broken symlink target ({stage_ctx}).")
                     else:
@@ -1500,25 +2698,52 @@ def cmd_audit(args: argparse.Namespace) -> int:
                     continue
 
                 stage_text = read_text(stage_ctx)
-                audited_files += 1
+                workspace_files += 1
                 link_errs, _ = _check_workspace_links(stage_ctx, stage_text, target_dir)
                 errors.extend(link_errs)
 
-                # Validate required stage sections
-                has_inputs = bool(re.search(r"(?im)^##\s+.*(?:inputs?|输入)", stage_text))
-                has_outputs = bool(re.search(r"(?im)^##\s+.*(?:outputs?|输出产物)", stage_text))
-                has_gate = bool(re.search(r"(?im)^##\s+.*(?:quality\s*gate|评审卡点)", stage_text))
+                stripped_stage = _strip_non_audited_prose(stage_text)
+                headings = re.findall(r"(?m)^##[ \t]+(.+?)[ \t]*$", stripped_stage)
+                inputs_idxs = [i for i, h in enumerate(headings) if re.search(r"(?i)\binputs?\b|输入", h)]
+                outputs_idxs = [
+                    i for i, h in enumerate(headings) if re.search(r"(?i)\boutputs?\b|输出产物|输出|交付物", h)
+                ]
+                gate_idxs = [
+                    i
+                    for i, h in enumerate(headings)
+                    if re.search(r"(?i)quality\s*gate|质量卡点|评审卡点|质量门禁|验收卡点", h)
+                ]
+                handoff_idxs = [i for i, h in enumerate(headings) if re.search(r"(?i)\bhandoff\b|交接条件|交接", h)]
+
                 missing_secs = []
-                if not has_inputs:
+                if not inputs_idxs:
                     missing_secs.append("Inputs")
-                if not has_outputs:
+                if not outputs_idxs:
                     missing_secs.append("Outputs")
-                if not has_gate:
+                if not gate_idxs:
                     missing_secs.append("Quality Gate")
+                if not handoff_idxs:
+                    missing_secs.append("Handoff")
                 if missing_secs:
                     errors.append(
                         f"{stage_rel}: missing required stage section(s): {', '.join(missing_secs)}."
                     )
+                else:
+                    has_distinct_4 = any(
+                        True
+                        for a in inputs_idxs[:4]
+                        for b in outputs_idxs[:4]
+                        if b != a
+                        for c in gate_idxs[:4]
+                        if c not in (a, b)
+                        for d in handoff_idxs[:4]
+                        if d not in (a, b, c)
+                    )
+                    if not has_distinct_4:
+                        errors.append(
+                            f"{stage_rel}: required stage sections (Inputs, Outputs, Quality Gate, Handoff) "
+                            "must be separate '##' headings."
+                        )
 
                 placeholders = _find_unresolved_placeholders(stage_text)
                 if placeholders:
@@ -1526,9 +2751,13 @@ def cmd_audit(args: argparse.Namespace) -> int:
                         f"{stage_rel} contains unresolved placeholder(s): {', '.join(f'[{p}]' for p in placeholders)}."
                     )
 
-                if ctx_file.is_file():
-                    expected_link = f"stages/{stage_entry.name}/CONTEXT.md"
-                    if expected_link not in ctx_links_targets:
+                if ctx_exists:
+                    expected_logical = stage_rel
+                    try:
+                        expected_resolved = stage_ctx.relative_to(target_dir).as_posix()
+                    except ValueError:
+                        expected_resolved = expected_logical
+                    if expected_logical not in ctx_links_targets and expected_resolved not in ctx_links_targets:
                         warnings.append(
                             f"stages/{stage_entry.name} is not referenced in root CONTEXT.md."
                         )
@@ -1544,7 +2773,63 @@ def cmd_audit(args: argparse.Namespace) -> int:
                         f"{stage_rel} estimated at ~{s_tokens} tokens (budget: {max_tokens})."
                     )
 
-    # 4. Tool pointer files
+                # Audit markdown outputs inside stages/<stage>/outputs/
+                outputs_rel = f"stages/{stage_entry.name}/outputs"
+                raw_outputs = target_dir / outputs_rel
+                if _safe_exists(raw_outputs) or _is_symlink_or_junction(raw_outputs):
+                    outputs_dir = resolve_within(target_dir, outputs_rel, "--dir")
+                    if _safe_is_dir(outputs_dir):
+                        for out_item in _safe_iterdir(outputs_dir):
+                            out_rel = f"{outputs_rel}/{out_item.name}"
+                            resolved_out = resolve_within(target_dir, out_rel, "--dir")
+                            if _safe_is_file(resolved_out) and out_item.suffix.lower() == ".md":
+                                out_text = read_text(resolved_out)
+                                workspace_files += 1
+                                out_errs, _ = _check_workspace_links(resolved_out, out_text, target_dir)
+                                errors.extend(out_errs)
+                                out_ph = _find_unresolved_placeholders(out_text)
+                                if out_ph:
+                                    warnings.append(
+                                        f"{out_rel} contains unresolved placeholder(s): {', '.join(f'[{p}]' for p in out_ph)}."
+                                    )
+    else:
+        warnings.append("stages/ directory not found (workspace has no staged playbooks).")
+
+    # 4. STATUS.md (after actual_stages populated so ghost-progress check has ground truth)
+    raw_status = target_dir / "STATUS.md"
+    status_file = resolve_within(target_dir, "STATUS.md", "--dir")
+    if _safe_is_dir(status_file):
+        raise WorkspaceIOError(f"Cannot inspect {status_file}: it is a directory, not a file.")
+    if _safe_exists(status_file):
+        status_text = read_text(status_file)
+        workspace_files += 1
+        link_errs, _ = _check_workspace_links(status_file, status_text, target_dir)
+        errors.extend(link_errs)
+
+        sp_state, _ = _extract_marker_block(
+            status_text, STAGE_PROGRESS_START_MARKER, STAGE_PROGRESS_END_MARKER
+        )
+        if sp_state == "corrupted":
+            errors.append(
+                f"STATUS.md: unpaired or corrupted Stage Progress markers ({STAGE_PROGRESS_START_MARKER} / {STAGE_PROGRESS_END_MARKER})."
+            )
+
+        _audit_status_consistency(status_text, target_dir, actual_stages, errors, warnings)
+
+        placeholders = _find_unresolved_placeholders(status_text)
+        if placeholders:
+            warnings.append(
+                f"STATUS.md contains unresolved placeholder(s): {', '.join(f'[{p}]' for p in placeholders)}."
+            )
+        est_tokens = _estimate_tokens(status_text)
+        if max_tokens > 0 and est_tokens > max_tokens:
+            warnings.append(f"STATUS.md estimated at ~{est_tokens} tokens (budget: {max_tokens}).")
+    elif _is_symlink_or_junction(raw_status):
+        errors.append(f"STATUS.md: broken symlink target ({status_file}).")
+    else:
+        warnings.append("STATUS.md not found (cold-start handoff status file missing).")
+
+    # 5. Tool pointer files
     tools_arg = getattr(args, "tools", None)
     tool_entries: list[tuple[str, str, Path]] = []
     if tools_arg is not None:
@@ -1554,21 +2839,23 @@ def cmd_audit(args: argparse.Namespace) -> int:
             errors.append(msg)
         else:
             selected_tools, unknown_tools = _resolve_target_tools(
-                tools_arg, target_dir, include_default_agents=False
+                tools_arg, target_dir, include_existing_agents=False
             )
             for tool in unknown_tools:
                 msg = f"Unknown tool key: '{tool}'. Supported: {', '.join(TOOL_TARGET_MAP)}"
                 print(f"[ERROR] {msg}", file=sys.stderr)
                 errors.append(msg)
+            if not selected_tools and not unknown_tools:
+                warnings.append("Requested --tools resolved to zero target tools in current environment.")
             for tool in selected_tools:
                 if tool not in TOOL_TARGET_MAP:
                     continue
                 rel = TOOL_TARGET_MAP[tool]
                 raw = target_dir / rel
                 dest = resolve_within(target_dir, rel, "--tools")
-                if dest.is_dir():
-                    errors.append(f"{rel}: expected a file, found a directory.")
-                elif dest.exists():
+                if _safe_is_dir(dest):
+                    raise WorkspaceIOError(f"Cannot inspect {dest}: it is a directory, not a file.")
+                elif _safe_exists(dest):
                     tool_entries.append((tool, rel, dest))
                 elif _is_symlink_or_junction(raw):
                     errors.append(f"{rel}: broken symlink target ({dest}).")
@@ -1577,20 +2864,30 @@ def cmd_audit(args: argparse.Namespace) -> int:
     else:
         for tool, rel in TOOL_TARGET_MAP.items():
             raw = target_dir / rel
-            if raw.exists() or _is_symlink_or_junction(raw):
+            # Check intermediate parent symlinks too so `.cursor -> /outside` always fails loudly
+            parts = rel.split("/")
+            has_parent_sym = any(
+                _is_symlink_or_junction(target_dir.joinpath(*parts[:d]))
+                for d in range(1, len(parts))
+            )
+            if _safe_exists(raw) or _is_symlink_or_junction(raw) or has_parent_sym:
                 dest = resolve_within(target_dir, rel, "--dir")
-                if dest.is_dir():
-                    errors.append(f"{rel}: expected a file, found a directory.")
-                elif dest.exists():
+                if _safe_is_dir(dest):
+                    raise WorkspaceIOError(f"Cannot inspect {dest}: it is a directory, not a file.")
+                elif _safe_exists(dest):
                     tool_entries.append((tool, rel, dest))
-                else:
+                elif _is_symlink_or_junction(raw):
                     errors.append(f"{rel}: broken symlink target ({dest}).")
 
     for tool, rel, tool_path in tool_entries:
         t_text = read_text(tool_path)
-        audited_files += 1
         link_errs, _ = _check_workspace_links(tool_path, t_text, target_dir)
         errors.extend(link_errs)
+
+        if rel.endswith(".mdc") and not _has_valid_mdc_frontmatter(t_text):
+            errors.append(
+                f"{rel}: missing valid YAML frontmatter with 'alwaysApply: true'; re-run link."
+            )
 
         marker_state, actual_block = _extract_marker_block(
             t_text, WORKSPACE_START_MARKER, WORKSPACE_END_MARKER
@@ -1600,15 +2897,26 @@ def cmd_audit(args: argparse.Namespace) -> int:
                 f"{rel}: unpaired or corrupted boundary markers "
                 f"({WORKSPACE_START_MARKER} / {WORKSPACE_END_MARKER})."
             )
-        elif marker_state == "ok":
-            expected_pointer = build_pointer_content(
-                tool, tool_path, target_dir, ctx_file, status_file, lang
-            ).strip()
-            if actual_block != expected_pointer:
+        elif marker_state == "none":
+            if tools_arg is not None:
+                warnings.append(
+                    f"{rel}: requested tool file has no managed workspace pointer block."
+                )
+        elif marker_state == "ok" and ctx_exists:
+            accepted = {
+                build_pointer_content(tool, tool_path, target_dir, ctx_file, status_file, cand_lang).strip()
+                for cand_lang in ("zh", "en")
+            }
+            if actual_block not in accepted:
                 errors.append(
                     f"{rel}: linked workspace block is out of sync with workspace root; re-run link."
                 )
 
+        placeholders = _find_unresolved_placeholders(t_text)
+        if placeholders:
+            warnings.append(
+                f"{rel} contains unresolved placeholder(s): {', '.join(f'[{p}]' for p in placeholders)}."
+            )
         t_tokens = _estimate_tokens(t_text)
         if max_tokens > 0 and t_tokens > max_tokens:
             warnings.append(f"{rel} estimated at ~{t_tokens} tokens (budget: {max_tokens}).")
@@ -1626,7 +2934,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         return 1
 
     print(
-        f"[PASS] Audited {audited_files} workspace file(s) and {len(tool_entries)} tool pointer file(s): "
+        f"[PASS] Audited {workspace_files} workspace file(s) and {len(tool_entries)} tool pointer file(s): "
         "links valid, structure healthy."
     )
     return 0
@@ -1637,12 +2945,19 @@ def collect_workspace_inventory(
     env: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
     """Collect a deterministic, read-only inventory snapshot of target_dir."""
+    # Verify root directory is readable up front so chmod 000 raises WorkspaceIOError cleanly
+    _safe_iterdir(target_dir)
+
     knowledge_file_count = 0
     code_file_count = 0
+    other_file_count = 0
     walked = 0
     walk_truncated = False
 
-    for dirpath, dirnames, filenames in os.walk(target_dir):
+    def _on_walk_error(exc: OSError) -> None:
+        raise WorkspaceIOError(f"Cannot traverse {exc.filename or target_dir}: {exc}") from exc
+
+    for dirpath, dirnames, filenames in os.walk(target_dir, onerror=_on_walk_error):
         dirnames[:] = sorted(d for d in dirnames if d not in INVENTORY_SKIP_DIRS)
         for fname in sorted(filenames):
             walked += 1
@@ -1654,25 +2969,57 @@ def collect_workspace_inventory(
                 code_file_count += 1
             elif suffix in KNOWLEDGE_EXTENSIONS:
                 knowledge_file_count += 1
+            else:
+                other_file_count += 1
         if walk_truncated:
             break
 
-    code_manifests: list[str] = [
-        name for name in sorted(CODE_MANIFEST_FILES) if (target_dir / name).is_file()
-    ]
-    if (target_dir / ".github" / "workflows").is_dir():
-        code_manifests.append(".github/workflows")
+    code_manifests: list[str] = []
+    for name in sorted(CODE_MANIFEST_FILES):
+        raw_m = target_dir / name
+        if _safe_exists(raw_m) or _is_symlink_or_junction(raw_m):
+            resolved_m = resolve_within(target_dir, name, "--dir")
+            if _safe_is_file(resolved_m):
+                code_manifests.append(name)
 
-    has_context_l0 = (target_dir / "CONTEXT.md").is_file()
-    has_status = (target_dir / "STATUS.md").is_file()
-    has_workspace_meta = (target_dir / "_workspace").is_dir()
+    has_gh_workflows = False
+    raw_gh = target_dir / ".github" / "workflows"
+    if _safe_exists(raw_gh) or _is_symlink_or_junction(raw_gh):
+        resolved_gh = resolve_within(target_dir, ".github/workflows", "--dir")
+        if _safe_is_dir(resolved_gh):
+            has_gh_workflows = True
+            code_manifests.append(".github/workflows")
+
+    def _safe_check_file(rel: str) -> bool:
+        raw = target_dir / rel
+        if _safe_exists(raw) or _is_symlink_or_junction(raw):
+            resolved = resolve_within(target_dir, rel, "--dir")
+            return _safe_is_file(resolved)
+        return False
+
+    def _safe_check_dir(rel: str) -> bool:
+        raw = target_dir / rel
+        if _safe_exists(raw) or _is_symlink_or_junction(raw):
+            resolved = resolve_within(target_dir, rel, "--dir")
+            return _safe_is_dir(resolved)
+        return False
+
+    has_context_l0 = _safe_check_file("CONTEXT.md")
+    has_status = _safe_check_file("STATUS.md")
+    has_workspace_meta = _safe_check_dir("_workspace")
+    has_materials_dir = _safe_check_dir("materials")
+    has_archive_dir = _safe_check_dir("archive")
 
     stage_dirs: list[str] = []
     raw_stages = target_dir / "stages"
-    if raw_stages.exists() or _is_symlink_or_junction(raw_stages):
+    if _safe_exists(raw_stages) or _is_symlink_or_junction(raw_stages):
         resolved_stages = resolve_within(target_dir, "stages", "--dir")
-        if resolved_stages.is_dir():
-            stage_dirs = sorted(p.name for p in resolved_stages.iterdir() if p.is_dir())
+        if _safe_is_dir(resolved_stages):
+            for child in _safe_iterdir(resolved_stages):
+                if _safe_is_dir(child) or _is_symlink_or_junction(child):
+                    resolved_child = resolve_within(target_dir, f"stages/{child.name}", "--dir")
+                    if _safe_is_dir(resolved_child):
+                        stage_dirs.append(child.name)
 
     active_agents = [agent for agent, _ in detect_active_agents(env=env)]
     on_disk_tools = detect_tool_signatures(target_dir)
@@ -1680,9 +3027,9 @@ def collect_workspace_inventory(
     tool_files: list[dict[str, object]] = []
     for tool, rel_path in TOOL_TARGET_MAP.items():
         ctx_path = target_dir / rel_path
-        if ctx_path.exists() or _is_symlink_or_junction(ctx_path):
+        if _safe_exists(ctx_path) or _is_symlink_or_junction(ctx_path):
             resolved_tool = resolve_within(target_dir, rel_path, "--dir")
-            if resolved_tool.is_file():
+            if _safe_is_file(resolved_tool):
                 text = read_text(resolved_tool)
                 marker_state, _ = _extract_marker_block(
                     text, WORKSPACE_START_MARKER, WORKSPACE_END_MARKER
@@ -1701,28 +3048,35 @@ def collect_workspace_inventory(
                 })
 
     has_stages = bool(stage_dirs)
+    has_workspace_structure = (
+        has_context_l0
+        or has_status
+        or has_workspace_meta
+        or has_stages
+        or has_materials_dir
+        or has_archive_dir
+    )
     has_tool_files = bool(tool_files)
     has_tool_configs = bool(on_disk_tools)
+    total_files = knowledge_file_count + code_file_count + other_file_count
+    strong_manifests = [m for m in code_manifests if m != ".github/workflows"]
+    likely_code_repo = (
+        bool(strong_manifests)
+        or (has_gh_workflows and code_file_count > 0)
+        or (code_file_count >= 3 and code_file_count >= knowledge_file_count)
+    )
 
-    if (
-        (code_manifests or code_file_count >= 3)
-        and not has_context_l0
-        and not has_stages
-    ):
+    if likely_code_repo and not has_context_l0 and not has_stages:
         scale = "engineering-repo"
         recommended_mode = "engineering-redirect"
         guidance = (
-            "Software engineering repository detected (build manifests or source code): "
-            "prefer sibling skill jnnmia/project-architect instead of non-engineering workspace scaffolding."
+            "Software engineering repository detected (build manifests or source codebase): "
+            "use sister skill jnnmia/project-architect instead of non-engineering workspace scaffolding."
         )
     elif (
         not walk_truncated
-        and knowledge_file_count == 0
-        and code_file_count == 0
-        and not has_context_l0
-        and not has_status
-        and not has_workspace_meta
-        and not has_stages
+        and total_files == 0
+        and not has_workspace_structure
         and not has_tool_files
         and not has_tool_configs
     ):
@@ -1734,20 +3088,16 @@ def collect_workspace_inventory(
         )
     elif (
         not walk_truncated
-        and knowledge_file_count <= 2
-        and code_file_count <= 2
-        and not has_context_l0
-        and not has_status
-        and not has_workspace_meta
-        and not has_stages
+        and total_files <= 2
+        and not has_workspace_structure
         and not has_tool_files
         and not has_tool_configs
     ):
         scale = "one-shot"
         recommended_mode = "one-shot"
         guidance = (
-            "Tiny one-off task footprint (<=2 files, no stages): handle directly in conversation "
-            "instead of creating heavy stages/ and _workspace/ scaffolding unless multi-session work is planned."
+            "Tiny one-off task footprint (<=2 files, no workspace dirs): handle directly in dialogue "
+            "without creating stages/ and _workspace/ scaffolding unless multi-session work is planned."
         )
     else:
         scale = "brownfield"
@@ -1764,6 +3114,7 @@ def collect_workspace_inventory(
         "guidance": guidance,
         "knowledge_file_count": knowledge_file_count,
         "code_file_count": code_file_count,
+        "other_file_count": other_file_count,
         "code_manifests": code_manifests,
         "walk_truncated": walk_truncated,
         "has_context_l0": has_context_l0,
@@ -1779,7 +3130,7 @@ def collect_workspace_inventory(
 def cmd_inventory(args: argparse.Namespace) -> int:
     """Inspect a directory for non-engineering workspace mode selection (read-only)."""
     target_dir = _safe_resolve(Path(args.dir))
-    if not target_dir.is_dir():
+    if not _safe_is_dir(target_dir):
         print(f"[ERROR] Target directory does not exist: {target_dir}", file=sys.stderr)
         return 2
 
@@ -1787,8 +3138,8 @@ def cmd_inventory(args: argparse.Namespace) -> int:
 
     if report.get("walk_truncated"):
         print(
-            "[WARN] Directory scan stopped at 5000 files; counts represent a partial sample "
-            "and mode escalated to brownfield.",
+            f"[WARN] Directory scan stopped at 5000 files; counts represent a partial sample "
+            f"(recommended mode: {report['recommended_mode']}).",
             file=sys.stderr,
         )
 
@@ -1800,16 +3151,29 @@ def cmd_inventory(args: argparse.Namespace) -> int:
     stages = report["stage_dirs"]
     manifests = report["code_manifests"]
     tools = report["tool_files"]
+    on_disk = report["on_disk_tools"]
+
+    ws_present = [
+        label
+        for label, flag in (
+            ("CONTEXT.md", report["has_context_l0"]),
+            ("STATUS.md", report["has_status"]),
+            ("_workspace/", report["has_workspace_meta"]),
+        )
+        if flag
+    ]
 
     print(f"Workspace root        : {report['root']}")
     print(f"Recommended mode      : {report['recommended_mode']} (scale: {report['scale']})")
     print(f"Guidance              : {report['guidance']}")
     print(f"Active runtime agent  : {', '.join(active) if active else 'none'}")  # type: ignore[arg-type]
     print(
-        f"File footprint        : {report['knowledge_file_count']} knowledge/doc file(s), "
-        f"{report['code_file_count']} code file(s)"
+        f"File footprint        : {report['knowledge_file_count']} knowledge file(s), "
+        f"{report['code_file_count']} code file(s), {report['other_file_count']} other file(s)"
         + (" [truncated at 5000 files]" if report.get("walk_truncated") else "")
     )
+    print(f"Workspace structure   : {', '.join(ws_present) if ws_present else 'none'}")
+    print(f"On-disk tool traces   : {', '.join(on_disk) if on_disk else 'none'}")  # type: ignore[arg-type]
     print(f"Code manifests        : {', '.join(manifests) if manifests else 'none'}")  # type: ignore[arg-type]
     print(f"Stage directories     : {', '.join(stages) if stages else 'none'}")  # type: ignore[arg-type]
 
@@ -1863,10 +3227,20 @@ def main(argv: list[str] | None = None) -> int:
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
     # Init
-    p_init = subparsers.add_parser("init", help="Initialize L0/L1/L2 knowledge workspace structure")
+    p_init = subparsers.add_parser("init", help="Initialize L0/L1/L2/L3 knowledge workspace structure")
     p_init.add_argument("--dir", default=".", help="Target workspace root directory")
     p_init.add_argument("--name", default="", help="Workspace name")
     p_init.add_argument("--goal", default="", help="Workspace primary goal or deliverable summary")
+    p_init.add_argument(
+        "--deliverable",
+        default="",
+        help="Optional final deliverable format (fills [FINAL_DELIVERABLE] in _workspace/brief.md)",
+    )
+    p_init.add_argument(
+        "--audience",
+        default="",
+        help="Optional primary audience (fills [TARGET_AUDIENCE] in _workspace/brief.md)",
+    )
     p_init.add_argument(
         "--preset",
         choices=tuple(PRESET_STAGES.keys()),
@@ -1875,7 +3249,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_init.add_argument(
         "--stages",
-        default="",
+        default=None,
         help="Optional comma-separated custom stage slugs overriding --preset (e.g. '01-scope,02-draft,03-review')",
     )
     p_init.add_argument(
@@ -1887,7 +3261,7 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--force", action="store_true", help="Overwrite existing template files")
 
     # Add stage
-    p_add = subparsers.add_parser("add-stage", help="Add a stage directory and register it in CONTEXT.md")
+    p_add = subparsers.add_parser("add-stage", help="Add a stage directory and register it in CONTEXT.md and STATUS.md")
     p_add.add_argument("--dir", default=".", help="Target workspace root directory")
     p_add.add_argument("--name", required=True, help="Stage slug (e.g. 'fact-check' or '05-fact-check')")
     p_add.add_argument("--title", default="", help="Human-readable stage title")
@@ -1898,7 +3272,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Stage template language (defaults to matching CONTEXT.md language)",
     )
-    p_add.add_argument("--force", action="store_true", help="Overwrite existing stage CONTEXT.md")
+    p_add.add_argument("--force", action="store_true", help="Overwrite existing stage CONTEXT.md and row")
 
     # Inventory
     p_inv = subparsers.add_parser(
@@ -1917,7 +3291,7 @@ def main(argv: list[str] | None = None) -> int:
     p_detect.add_argument(
         "--fail-if-empty",
         action="store_true",
-        help="Exit with code 1 if no tool traces or active agent are detected",
+        help="Exit with code 1 if neither tool traces nor an active agent are detected (or no active agent under --active-only)",
     )
     p_detect.add_argument(
         "--active-only",
@@ -1959,13 +3333,13 @@ def main(argv: list[str] | None = None) -> int:
     # Audit
     p_audit = subparsers.add_parser(
         "audit",
-        help="Audit workspace links, stage contracts, pointer sync, and context budgets (read-only)",
+        help="Audit workspace links, stage contracts, STATUS.md consistency, pointer sync, and budgets (read-only)",
     )
     p_audit.add_argument("--dir", default=".", help="Target workspace root directory")
     p_audit.add_argument(
         "--tools",
         default=None,
-        help="Optional comma-separated tool keys to audit (default: all existing linked files)",
+        help="Optional comma-separated tool keys to audit (e.g. 'agents,claude', 'auto', or 'current'; default: all existing linked files)",
     )
     p_audit.add_argument(
         "--max-l0-lines",
@@ -1988,7 +3362,7 @@ def main(argv: list[str] | None = None) -> int:
     p_audit.add_argument(
         "--strict",
         action="store_true",
-        help="Treat audit warnings (unresolved placeholders, budget alerts, orphaned stages) as exit code 1 failures",
+        help="Treat audit warnings (unresolved placeholders, budget alerts, orphaned stages, missing optional docs) as exit code 1 failures",
     )
 
     args = parser.parse_args(argv)

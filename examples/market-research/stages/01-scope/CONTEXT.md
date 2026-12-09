@@ -2,32 +2,29 @@
 
 > 全局路由：[CONTEXT.md](../../CONTEXT.md) | 进度状态：[STATUS.md](../../STATUS.md)
 
-**阶段目标**：明确研究假设、评判维度与一手证据标准
+**阶段目标**：锁定技术 VP 决策关切的核心问题、横评维度与一手证据准入门槛
 
 ## 输入 (Inputs)
 
-- 阅读当前状态 [STATUS.md](../../STATUS.md) 中的上阶段决策与遗留问题。
-- 核对前置阶段输出与根目录 `materials/` 内的相关原始素材。
-- 对照 [brief.md](../../_workspace/brief.md) 与 [style-guide.md](../../_workspace/style-guide.md) 明确约束。
+- 阅读 [brief.md](../../_workspace/brief.md) 中的目标受众与边界约定。
+- 初读 [interview-notes.md](../../materials/interview-notes.md) 中的一线研发平台与创业团队诉求。
 
 ## 执行步骤 (Process)
 
-1. 盘点本阶段所需素材与信息缺口，存在缺口时显式标注，不靠臆测补齐。
-2. 围绕阶段目标整理结构化产物，重要事实保留可追溯出处。
-3. 将产物保存至本阶段 `outputs/` 目录，并同步更新根目录 `STATUS.md`。
+1. 提炼 3~5 个直接服务技术 VP 采购评审的核心研究问题。
+2. 确立跨工具对比必选维度（规则维护成本、企业安全边界、长周期跨会话可交接性）。
+3. 规定一手证据要求：访谈结论须标注团队规模与受访背景，外部基准须待官方资料复核。
 
 ## 输出产物 (Outputs)
 
-- 将本阶段产出写入 `outputs/` 目录（使用清晰可读的文件名并附日期或主题）。
-- 如有新增核心事实或边界调整，记录到 `STATUS.md` 的关键决策区。
+- 已产出并落盘：[research-scope.md](outputs/research-scope.md)。
 
-## 评审卡点 (Quality Gate)
+## 质量卡点 (Quality Gate)
 
-- 产物内容真实对应输入素材与明确出处，无未标记的猜测性结论。
-- 篇幅、语调与受众预期符合 `_workspace/brief.md` 与 `_workspace/style-guide.md`。
-- 本阶段未留有阻断后续推进的未说明缺口。
+- [x] 核心研究问题直接回应研发平台安全与多工具维护痛点，无空泛议题。
+- [x] 评判维度支持下一阶段横向打分与客观对比，非主观印象评价。
 
 ## 交接条件 (Handoff)
 
-- 上述 Quality Gate 全部核验通过，并将产物路径与下一步动作写入 [STATUS.md](../../STATUS.md)。
-- 下一步建议：推进至下一阶段 stages/02-sources/CONTEXT.md
+- [x] 上述质量卡点全部满足，并将阶段产出路径、核心维度与后续缺口记入 [STATUS.md](../../STATUS.md)。
+- 下一步：推进至下一阶段 [02-sources/CONTEXT.md](../02-sources/CONTEXT.md)

@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Unit test suite for Workspace Architect scaffolder and audit CLI."""
+"""Comprehensive unit and CLI tests for Workspace Architect (zero third-party deps, Python 3.9+)."""
 
 from __future__ import annotations
 
-import contextlib
-import io
+import ast
 import json
 import os
 import re
 import shutil
+import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,788 +17,1106 @@ from pathlib import Path
 from unittest import mock
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(SKILL_ROOT / "scripts"))
-import scaffold_workspace
+SCRIPT_PATH = SKILL_ROOT / "scripts" / "scaffold_workspace.py"
+if str(SCRIPT_PATH.parent) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_PATH.parent))
+
+import scaffold_workspace as sw  # noqa: E402
 
 
-class QuietResult:
-    """Capture stdout/stderr while invoking scaffold_workspace.main."""
+_SENSITIVE_ENV_PREFIXES = (
+    "CLAUDE",
+    "CURSOR",
+    "GEMINI",
+    "CODEX",
+    "COPILOT",
+    "GH_COPILOT",
+    "GITHUB_COPILOT",
+    "VSCODE",
+    "ANTIGRAVITY",
+)
+_SENSITIVE_ENV_EXACT = {"TERM_PROGRAM", "AGENT_MODE"}
 
-    @staticmethod
-    def run(func, argv):
-        out = io.StringIO()
-        err = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = func(argv)
-        return code, out.getvalue(), err.getvalue()
+
+def clean_env(**overrides: str) -> dict[str, str]:
+    """Build a host-isolated environment dict with agent variables stripped cleanly."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(_SENSITIVE_ENV_PREFIXES) and k not in _SENSITIVE_ENV_EXACT
+    }
+    env["PYTHONIOENCODING"] = "utf-8"
+    env.update(overrides)
+    return env
 
 
-class IsolatedEnvTestCase(unittest.TestCase):
-    """Base test case isolating temp dir, environment variables, and /proc inspection."""
+def run_cli(*args: str, env_overrides: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Run scaffold_workspace.py CLI in a clean isolated environment."""
+    return subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=clean_env(**(env_overrides or {})),
+    )
 
-    def setUp(self):
-        self.test_dir = Path(tempfile.mkdtemp(prefix="ws_arch_test_"))
-        self.chmod_restore = []
-        env_patcher = mock.patch.dict(os.environ, {}, clear=True)
-        proc_patcher = mock.patch.object(
-            scaffold_workspace, "_detect_ancestor_process_names", return_value=[]
-        )
-        env_patcher.start()
-        proc_patcher.start()
-        self.addCleanup(env_patcher.stop)
-        self.addCleanup(proc_patcher.stop)
 
-    def tearDown(self):
-        for path, mode in reversed(self.chmod_restore):
-            try:
-                os.chmod(path, mode)
-            except OSError:
-                pass
-        shutil.rmtree(self.test_dir, ignore_errors=True)
+def write_utf8(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
 
-    def _symlink(self, link_path: Path, target, target_is_directory: bool = False):
+
+def read_utf8(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def _github_anchor_slug(heading: str) -> str:
+    """Approximate GitHub Markdown heading anchor slug generation cleanly."""
+    slug = heading.strip().lower()
+    slug = re.sub(r"[`*_~]", "", slug)
+    out: list[str] = []
+    for ch in slug:
+        if ch == " ":
+            out.append("-")
+        elif ch == "-" or ch == "_" or ch.isalnum():
+            out.append(ch)
+    return "".join(out)
+
+
+class WorkspaceTestCase(unittest.TestCase):
+    """Base test case providing a managed temporary directory and clean init helper."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.ws = Path(self._tmp.name).resolve()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def make_symlink(self, link_path: Path, target: Path, target_is_directory: bool = False) -> None:
         try:
             os.symlink(target, link_path, target_is_directory=target_is_directory)
         except (OSError, NotImplementedError) as exc:
             self.skipTest(f"Symlinks unavailable in test environment: {exc}")
 
+    def init_clean(self, target: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+        res = run_cli(
+            "init",
+            "--dir", str(target),
+            "--deliverable", "Executive Decision Brief",
+            "--audience", "VP of Engineering",
+            *extra,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        return res
 
-class TestInitAndStages(IsolatedEnvTestCase):
-    """Verify workspace init presets, custom stages, i18n, idempotency, and add-stage."""
 
-    def test_init_supports_all_presets(self):
-        for preset, expected_stages in scaffold_workspace.PRESET_STAGES.items():
+class TestInitAndPresets(WorkspaceTestCase):
+    def test_all_presets_zh_pass_strict_audit(self) -> None:
+        for preset in ("general", "research", "writing", "delivery", "knowledge"):
             with self.subTest(preset=preset):
-                ws = self.test_dir / f"ws_{preset}"
-                code, _out, err = QuietResult.run(
-                    scaffold_workspace.main,
-                    [
-                        "init",
-                        "--dir", str(ws),
-                        "--name", f"demo-{preset}",
-                        "--goal", f"Goal for {preset}",
-                        "--preset", preset,
-                    ],
-                )
-                self.assertEqual(code, 0, err)
-                self.assertTrue((ws / "CONTEXT.md").is_file())
-                self.assertTrue((ws / "STATUS.md").is_file())
-                self.assertTrue((ws / "_workspace" / "brief.md").is_file())
-                self.assertTrue((ws / "_workspace" / "style-guide.md").is_file())
-                self.assertTrue((ws / "materials" / ".gitkeep").is_file())
-                self.assertTrue((ws / "archive" / ".gitkeep").is_file())
+                d = self.ws / f"zh_{preset}"
+                self.init_clean(d, "--name", f"ws-{preset}", "--goal", "Topic validation goal", "--preset", preset, "--lang", "zh")
+                aud = run_cli("audit", "--dir", str(d), "--strict")
+                self.assertEqual(aud.returncode, 0, aud.stderr + aud.stdout)
+                for md in d.rglob("*.md"):
+                    self.assertNotIn("PREV_OUTPUTS_LINK", read_utf8(md), str(md))
 
-                l0 = (ws / "CONTEXT.md").read_text(encoding="utf-8")
-                self.assertIn(f"demo-{preset}", l0)
-                self.assertNotIn("[STAGE_TABLE_ROWS]", l0)
-                for stage_slug, *_rest in expected_stages:
-                    self.assertTrue((ws / "stages" / stage_slug / "CONTEXT.md").is_file())
-                    self.assertTrue((ws / "stages" / stage_slug / "outputs" / ".gitkeep").is_file())
-                    self.assertIn(f"stages/{stage_slug}/CONTEXT.md", l0)
+    def test_all_presets_en_pass_strict_audit(self) -> None:
+        for preset in ("general", "research", "writing", "delivery", "knowledge"):
+            with self.subTest(preset=preset):
+                d = self.ws / f"en_{preset}"
+                self.init_clean(d, "--name", f"ws-{preset}", "--goal", "Topic validation goal", "--preset", preset, "--lang", "en")
+                aud = run_cli("audit", "--dir", str(d), "--strict")
+                self.assertEqual(aud.returncode, 0, aud.stderr + aud.stdout)
+                for md in d.rglob("*.md"):
+                    self.assertNotIn("PREV_OUTPUTS_LINK", read_utf8(md), str(md))
 
-    def test_init_custom_stages_english_and_output_encoding(self):
-        code, _out, err = QuietResult.run(
-            scaffold_workspace.main,
-            [
-                "init",
-                "--dir", str(self.test_dir),
-                "--name", "custom-en",
-                "--goal", "Publish quarterly whitepaper",
-                "--stages", "collect,02-synthesize,review",
-                "--lang", "en",
-            ],
+    def test_deliverable_audience_and_single_pass_substitution(self) -> None:
+        d = self.ws / "single_pass"
+        res = run_cli(
+            "init",
+            "--dir", str(d),
+            "--name", "[WORKSPACE_GOAL]",
+            "--goal", "Primary Goal",
+            "--deliverable", "[TARGET_AUDIENCE]",
+            "--audience", "VP Team",
         )
-        self.assertEqual(code, 0, err)
-        self.assertTrue((self.test_dir / "stages" / "01-collect" / "CONTEXT.md").is_file())
-        self.assertTrue((self.test_dir / "stages" / "02-synthesize" / "CONTEXT.md").is_file())
-        self.assertTrue((self.test_dir / "stages" / "03-review" / "CONTEXT.md").is_file())
+        self.assertEqual(res.returncode, 0, res.stderr)
+        brief = read_utf8(d / "_workspace" / "brief.md")
+        self.assertIn("# Workspace Brief — [WORKSPACE_GOAL]", brief)
+        self.assertIn("**最终交付物**：[TARGET_AUDIENCE]", brief)
+        self.assertIn("**主要读者 / 接收方**：VP Team", brief)
 
-        l0_bytes = (self.test_dir / "CONTEXT.md").read_bytes()
-        self.assertFalse(l0_bytes.startswith(b"\xef\xbb\xbf"))
-        self.assertNotIn(b"\r", l0_bytes)
-        stage_text = (self.test_dir / "stages" / "01-collect" / "CONTEXT.md").read_text(encoding="utf-8")
-        self.assertIn("Stage 01", stage_text)
-        self.assertIn("## Inputs", stage_text)
-        self.assertIn("## Quality Gate", stage_text)
+    def test_audit_strict_flags_omitted_deliverable_audience_placeholders(self) -> None:
+        d = self.ws / "missing_brief_fields"
+        self.assertEqual(run_cli("init", "--dir", str(d)).returncode, 0)
+        aud_non_strict = run_cli("audit", "--dir", str(d))
+        self.assertEqual(aud_non_strict.returncode, 0)
+        self.assertIn("[FINAL_DELIVERABLE]", aud_non_strict.stderr)
+        aud_strict = run_cli("audit", "--dir", str(d), "--strict")
+        self.assertEqual(aud_strict.returncode, 1)
 
-    def test_init_idempotency_and_force_and_invalid_stages(self):
-        QuietResult.run(
-            scaffold_workspace.main, ["init", "--dir", str(self.test_dir), "--name", "idem"]
+    def test_custom_stages_auto_numbered_and_underscores_allowed(self) -> None:
+        d = self.ws / "custom_auto"
+        self.init_clean(
+            d,
+            "--name", "custom",
+            "--goal", "Custom pipeline",
+            "--stages", " scope , data_collect , final-edit ",
         )
-        custom_l0 = "# Custom L0\nKeep me intact.\n"
-        (self.test_dir / "CONTEXT.md").write_text(custom_l0, encoding="utf-8")
+        for slug in ("01-scope", "02-data_collect", "03-final-edit"):
+            self.assertTrue((d / "stages" / slug / "CONTEXT.md").is_file())
+        aud = run_cli("audit", "--dir", str(d), "--strict")
+        self.assertEqual(aud.returncode, 0, aud.stderr + aud.stdout)
 
-        c2, _o2, _e2 = QuietResult.run(
-            scaffold_workspace.main, ["init", "--dir", str(self.test_dir), "--name", "idem"]
+    def test_custom_stages_explicit_numbers_preserved_and_linked(self) -> None:
+        d = self.ws / "custom_explicit"
+        self.init_clean(d, "--stages", "02-alpha, 05-beta")
+        self.assertTrue((d / "stages" / "02-alpha" / "CONTEXT.md").is_file())
+        self.assertTrue((d / "stages" / "05-beta" / "CONTEXT.md").is_file())
+        beta_ctx = read_utf8(d / "stages" / "05-beta" / "CONTEXT.md")
+        self.assertIn("../02-alpha/outputs/", beta_ctx)
+        self.assertEqual(run_cli("audit", "--dir", str(d), "--strict").returncode, 0)
+
+    def test_custom_stages_rejects_empty_invalid_and_duplicate_prefixes(self) -> None:
+        for bad_stages in ("", "   ", "../escape", "bad slug!", "01-a,01-b", "alpha,01-beta"):
+            with self.subTest(stages=bad_stages):
+                d = self.ws / "bad_stages"
+                res = run_cli("init", "--dir", str(d), "--stages", bad_stages)
+                self.assertEqual(res.returncode, 1, f"{bad_stages}: {res.stdout} {res.stderr}")
+
+    def test_init_non_clobbering_without_force_and_overwrite_with_force(self) -> None:
+        d = self.ws / "non_clobber"
+        self.init_clean(d, "--name", "demo")
+        custom = read_utf8(d / "CONTEXT.md") + "\n<!-- CUSTOM_USER_LINE -->\n"
+        write_utf8(d / "CONTEXT.md", custom)
+
+        res_skip = run_cli("init", "--dir", str(d), "--name", "changed")
+        self.assertEqual(res_skip.returncode, 0)
+        self.assertIn("[SKIP]", res_skip.stdout)
+        self.assertIn("CUSTOM_USER_LINE", read_utf8(d / "CONTEXT.md"))
+
+        res_force = run_cli("init", "--dir", str(d), "--name", "changed", "--force")
+        self.assertEqual(res_force.returncode, 0)
+        self.assertNotIn("CUSTOM_USER_LINE", read_utf8(d / "CONTEXT.md"))
+
+    def test_init_status_wraps_stage_progress_in_markers(self) -> None:
+        d = self.ws / "status_markers"
+        self.init_clean(d, "--preset", "delivery")
+        status_text = read_utf8(d / "STATUS.md")
+        self.assertIn(sw.STAGE_PROGRESS_START_MARKER, status_text)
+        self.assertIn(sw.STAGE_PROGRESS_END_MARKER, status_text)
+        for slug in ("01-discovery", "02-proposal", "03-execution", "04-handoff"):
+            self.assertIn(f"`{slug}`", status_text)
+
+    def test_shared_02_research_stage_links_correct_upstream_per_preset(self) -> None:
+        d_gen = self.ws / "gen"
+        d_writ = self.ws / "writ"
+        self.init_clean(d_gen, "--preset", "general")
+        self.init_clean(d_writ, "--preset", "writing")
+
+        gen_r = read_utf8(d_gen / "stages" / "02-research" / "CONTEXT.md")
+        writ_r = read_utf8(d_writ / "stages" / "02-research" / "CONTEXT.md")
+        self.assertIn("../01-intake/outputs/", gen_r)
+        self.assertIn("../01-outline/outputs/", writ_r)
+
+    def test_init_rejects_regular_file_as_target_dir(self) -> None:
+        f = self.ws / "not_a_dir.txt"
+        write_utf8(f, "hello\n")
+        res = run_cli("init", "--dir", str(f))
+        self.assertEqual(res.returncode, 2)
+
+    def test_init_outputs_utf8_no_bom_lf_only(self) -> None:
+        d = self.ws / "encoding_check"
+        self.init_clean(d, "--preset", "research")
+        for path in d.rglob("*"):
+            if path.is_file():
+                raw = path.read_bytes()
+                self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), str(path))
+                self.assertNotIn(b"\r", raw, str(path))
+                raw.decode("utf-8")
+
+
+class TestAddStage(WorkspaceTestCase):
+    def test_add_stage_updates_context_status_and_links_prev_stage(self) -> None:
+        d = self.ws / "add_basic"
+        self.init_clean(d, "--preset", "writing")
+        res = run_cli(
+            "add-stage",
+            "--dir", str(d),
+            "--name", "fact_check",
+            "--title", "Fact Check",
+            "--goal", "Cross-verify all numbers",
         )
-        self.assertEqual(c2, 0)
-        self.assertEqual((self.test_dir / "CONTEXT.md").read_text(encoding="utf-8"), custom_l0)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("[NOTICE]", res.stderr)
+        new_ctx = read_utf8(d / "stages" / "05-fact_check" / "CONTEXT.md")
+        self.assertIn("../04-edit/outputs/", new_ctx)
+        self.assertIn("`05-fact_check`", read_utf8(d / "CONTEXT.md"))
+        self.assertIn("`05-fact_check`", read_utf8(d / "STATUS.md"))
+        aud = run_cli("audit", "--dir", str(d), "--strict")
+        self.assertEqual(aud.returncode, 0, aud.stderr + aud.stdout)
 
-        c3, _o3, _e3 = QuietResult.run(
-            scaffold_workspace.main,
-            ["init", "--dir", str(self.test_dir), "--name", "idem", "--force"],
+    def test_add_stage_explicit_slug_picks_highest_preceding_stage(self) -> None:
+        d = self.ws / "add_mid"
+        self.init_clean(d, "--stages", "01-alpha,03-gamma")
+        res = run_cli(
+            "add-stage", "--dir", str(d), "--name", "02-beta", "--title", "Beta", "--goal", "Mid"
         )
-        self.assertEqual(c3, 0)
-        self.assertIn("# CONTEXT.md — idem", (self.test_dir / "CONTEXT.md").read_text(encoding="utf-8"))
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        beta_ctx = read_utf8(d / "stages" / "02-beta" / "CONTEXT.md")
+        self.assertIn("../01-alpha/outputs/", beta_ctx)
+        self.assertNotIn("../03-gamma/outputs/", beta_ctx)
 
-        for bad_stages in ("../escape", "bad/slash", "01-a,01-a"):
-            c_bad, _ob, eb = QuietResult.run(
-                scaffold_workspace.main,
-                ["init", "--dir", str(self.test_dir / "bad_ws"), "--stages", bad_stages],
-            )
-            self.assertEqual(c_bad, 1, eb)
+    def test_add_stage_inherits_lang_from_l0_and_supports_lang_override(self) -> None:
+        d = self.ws / "add_lang"
+        self.init_clean(d, "--lang", "en")
+        res_en = run_cli("add-stage", "--dir", str(d), "--name", "extra")
+        self.assertEqual(res_en.returncode, 0)
+        self.assertIn("## Inputs", read_utf8(d / "stages" / "05-extra" / "CONTEXT.md"))
 
-    def test_add_stage_auto_numbering_table_sync_and_idempotency(self):
-        QuietResult.run(
-            scaffold_workspace.main,
-            ["init", "--dir", str(self.test_dir), "--name", "staged", "--preset", "research"],
+        res_zh = run_cli("add-stage", "--dir", str(d), "--name", "zh-step", "--lang", "zh")
+        self.assertEqual(res_zh.returncode, 0)
+        self.assertIn("## 输入 (Inputs)", read_utf8(d / "stages" / "06-zh-step" / "CONTEXT.md"))
+
+    def test_add_stage_rejects_invalid_slug_duplicate_prefix_and_non_clobbering(self) -> None:
+        d = self.ws / "add_err"
+        self.init_clean(d, "--preset", "knowledge")
+
+        self.assertEqual(run_cli("add-stage", "--dir", str(d), "--name", "bad/name").returncode, 1)
+        self.assertEqual(run_cli("add-stage", "--dir", str(d), "--name", "01-other").returncode, 1)
+
+        skip_res = run_cli("add-stage", "--dir", str(d), "--name", "01-inbox", "--goal", "Ignored update")
+        self.assertEqual(skip_res.returncode, 0, skip_res.stderr)
+        self.assertIn("[SKIP]", skip_res.stdout)
+        self.assertNotIn("Ignored update", read_utf8(d / "stages" / "01-inbox" / "CONTEXT.md"))
+
+        force_res = run_cli(
+            "add-stage", "--dir", str(d), "--name", "01-inbox", "--goal", "Updated inbox", "--force"
         )
-        # Add user prose outside markers in CONTEXT.md to verify preservation
-        ctx_path = self.test_dir / "CONTEXT.md"
-        ctx_path.write_text(ctx_path.read_text(encoding="utf-8") + "\n## User Notes\nPreserve this footer.\n", encoding="utf-8")
+        self.assertEqual(force_res.returncode, 0, force_res.stderr)
+        self.assertIn("Updated inbox", read_utf8(d / "stages" / "01-inbox" / "CONTEXT.md"))
+        self.assertIn("Updated inbox", read_utf8(d / "CONTEXT.md"))
 
-        c1, _o1, e1 = QuietResult.run(
-            scaffold_workspace.main,
-            [
-                "add-stage",
-                "--dir", str(self.test_dir),
-                "--name", "fact-check",
-                "--title", "Fact Check",
-                "--goal", "Cross-verify external figures",
-            ],
-        )
-        self.assertEqual(c1, 0, e1)
-        self.assertTrue((self.test_dir / "stages" / "05-fact-check" / "CONTEXT.md").is_file())
-        self.assertTrue((self.test_dir / "stages" / "05-fact-check" / "outputs" / ".gitkeep").is_file())
+    def test_add_stage_rejects_dir_collision_on_context_or_status(self) -> None:
+        d = self.ws / "add_dir_collision"
+        (d / "CONTEXT.md").mkdir(parents=True)
+        res = run_cli("add-stage", "--dir", str(d), "--name", "alpha")
+        self.assertEqual(res.returncode, 2)
 
-        updated_l0 = ctx_path.read_text(encoding="utf-8")
-        self.assertIn("stages/05-fact-check/CONTEXT.md", updated_l0)
-        self.assertIn("## User Notes\nPreserve this footer.", updated_l0)
+        d2 = self.ws / "add_status_dir_collision"
+        self.init_clean(d2)
+        (d2 / "STATUS.md").unlink()
+        (d2 / "STATUS.md").mkdir()
+        res2 = run_cli("add-stage", "--dir", str(d2), "--name", "extra")
+        self.assertEqual(res2.returncode, 2)
 
-        # Idempotent re-run must not duplicate row in CONTEXT.md
-        c2, _o2, _e2 = QuietResult.run(
-            scaffold_workspace.main,
-            ["add-stage", "--dir", str(self.test_dir), "--name", "05-fact-check"],
-        )
-        self.assertEqual(c2, 0)
+    def test_add_stage_warns_when_markers_missing_or_corrupted(self) -> None:
+        d = self.ws / "add_warn"
+        self.init_clean(d, "--preset", "knowledge")
+        ctx = read_utf8(d / "CONTEXT.md").replace(sw.STAGES_START_MARKER, "<!-- NO START -->")
+        write_utf8(d / "CONTEXT.md", ctx)
+        st = read_utf8(d / "STATUS.md").replace(sw.STAGE_PROGRESS_START_MARKER, "")
+        write_utf8(d / "STATUS.md", st)
+
+        res = run_cli("add-stage", "--dir", str(d), "--name", "extra")
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("[WARN]", res.stderr)
+        self.assertTrue((d / "stages" / "04-extra" / "CONTEXT.md").is_file())
+
+
+class TestDetect(WorkspaceTestCase):
+    def test_detect_ignores_falsy_env_values(self) -> None:
+        for val in ("", "0", "false", "no", "off", "FALSE", "No", "Off"):
+            with self.subTest(val=val):
+                env = clean_env(CLAUDE_CODE=val, CURSOR_AGENT=val, GEMINI_CLI=val)
+                self.assertEqual(sw.detect_active_agents(env=env), [])
+
+    def test_detect_tightened_cursor_askpass_regex(self) -> None:
         self.assertEqual(
-            ctx_path.read_text(encoding="utf-8").count("stages/05-fact-check/CONTEXT.md"),
-            1,
-        )
-
-        # Corrupted STAGES markers warn without destroying user notes
-        ctx_path.write_text("# Broken\n<!-- STAGES START -->\nno end\nKeep text\n", encoding="utf-8")
-        c3, _o3, e3 = QuietResult.run(
-            scaffold_workspace.main,
-            ["add-stage", "--dir", str(self.test_dir), "--name", "final-polish"],
-        )
-        self.assertEqual(c3, 0)
-        self.assertIn("[WARN]", e3)
-        self.assertIn("Keep text", ctx_path.read_text(encoding="utf-8"))
-
-
-class TestDetectAndInventory(IsolatedEnvTestCase):
-    """Verify read-only active tool detection and workspace inventory classification."""
-
-    def test_active_indicator_tables_match_tool_target_map(self):
-        for tool in scaffold_workspace.ACTIVE_AGENT_INDICATORS:
-            self.assertIn(tool, scaffold_workspace.TOOL_TARGET_MAP)
-        for tool in scaffold_workspace.ACTIVE_AGENT_PROCESS_PATTERNS:
-            self.assertIn(tool, scaffold_workspace.TOOL_TARGET_MAP)
-
-    def test_detect_active_agents_env_boundary_and_disk_file_only_signatures(self):
-        self.assertEqual(
-            scaffold_workspace.detect_active_agents(
-                env={
-                    "CURSOR_THEME": "Adwaita",
-                    "VSCODE_GIT_ASKPASS_MAIN": "/Users/traeger/.vscode/askpass.sh",
-                }
-            ),
+            sw.detect_active_agents(env=clean_env(VSCODE_GIT_ASKPASS_MAIN="/home/cursor/vscode/askpass.sh")),
             [],
         )
-        hits = dict(
-            scaffold_workspace.detect_active_agents(
-                env={
-                    "CLAUDE_CODE": "1",
-                    "VSCODE_GIT_ASKPASS_MAIN": "/Applications/Cursor.app/Contents/askpass.sh",
-                }
-            )
+        self.assertEqual(
+            sw.detect_active_agents(env=clean_env(VSCODE_GIT_ASKPASS_MAIN="/Users/traeger/.vscode/askpass.sh")),
+            [],
         )
-        self.assertIn("claude", hits)
-        self.assertIn("cursor", hits)
+        for path in (
+            "/home/u/.cursor-server/bin/123/askpass.sh",
+            "/Applications/Cursor.app/Contents/Resources/app/askpass.sh",
+            "/opt/cursor/askpass-main.sh",
+        ):
+            with self.subTest(path=path):
+                agents = [a for a, _ in sw.detect_active_agents(env=clean_env(VSCODE_GIT_ASKPASS_MAIN=path))]
+                self.assertIn("cursor", agents)
 
-        # Directory named AGENTS.md or CLAUDE.md must not count as file-only signature
-        (self.test_dir / "AGENTS.md").mkdir()
-        (self.test_dir / "CLAUDE.md").mkdir()
-        self.assertEqual(scaffold_workspace.detect_tool_signatures(self.test_dir), {})
+    def test_detect_on_disk_signatures_and_type_checks(self) -> None:
+        write_utf8(self.ws / "CLAUDE.md", "# local\n")
+        (self.ws / ".claude").mkdir()
+        (self.ws / ".cursor" / "rules").mkdir(parents=True)
+        write_utf8(self.ws / "GEMINI.md", "# gemini\n")
+        (self.ws / ".github").mkdir()
+        write_utf8(self.ws / ".github" / "copilot-instructions.md", "# copilot\n")
+        write_utf8(self.ws / "AGENTS.md", "# agents\n")
 
-        # Real empty dir detect -> exit 0 with notice; --fail-if-empty -> exit 1; --active-only
-        empty = self.test_dir / "empty"
-        empty.mkdir()
-        c0, out0, err0 = QuietResult.run(scaffold_workspace.main, ["detect", "--dir", str(empty)])
-        self.assertEqual(c0, 0)
-        self.assertIn("[NOTICE]", err0)
-        self.assertIn("[no trace]", out0)
+        sigs = sw.detect_tool_signatures(self.ws)
+        self.assertEqual(set(sigs.keys()), {"agents", "claude", "gemini", "cursor", "copilot"})
 
-        c1, _o1, _e1 = QuietResult.run(
-            scaffold_workspace.main, ["detect", "--dir", str(empty), "--fail-if-empty"]
+        d2 = self.ws / "wrong_types"
+        d2.mkdir()
+        write_utf8(d2 / ".claude", "file-not-dir")
+        (d2 / "GEMINI.md").mkdir()
+        self.assertEqual(sw.detect_tool_signatures(d2), {})
+
+    def test_detect_active_only_stdout(self) -> None:
+        res_none = run_cli("detect", "--dir", str(self.ws), "--active-only")
+        self.assertEqual(res_none.returncode, 0)
+        self.assertEqual(res_none.stdout.strip(), "none")
+
+        res_claude = run_cli(
+            "detect", "--dir", str(self.ws), "--active-only", env_overrides={"CLAUDE_CODE": "1"}
         )
-        self.assertEqual(c1, 1)
+        self.assertEqual(res_claude.returncode, 0)
+        self.assertEqual(res_claude.stdout.strip(), "claude")
 
-        with mock.patch.dict(os.environ, {"CLAUDE_CODE": "1"}, clear=True):
-            ca, outa, _ea = QuietResult.run(
-                scaffold_workspace.main, ["detect", "--dir", str(empty), "--active-only"]
-            )
-            self.assertEqual(ca, 0)
-            self.assertEqual(outa.strip(), "claude")
+    def test_detect_fail_if_empty_respects_active_agents(self) -> None:
+        res_empty = run_cli("detect", "--dir", str(self.ws), "--fail-if-empty")
+        self.assertEqual(res_empty.returncode, 1)
 
-    def test_inventory_modes_and_truncation_and_readonly(self):
-        # 1. Greenfield empty dir
-        green = self.test_dir / "green"
-        green.mkdir()
-        cg, outg, _ = QuietResult.run(
-            scaffold_workspace.main, ["inventory", "--dir", str(green), "--json"]
+        res_active = run_cli(
+            "detect", "--dir", str(self.ws), "--fail-if-empty", env_overrides={"CLAUDE_CODE": "1"}
         )
-        self.assertEqual(cg, 0)
-        self.assertEqual(json.loads(outg)["recommended_mode"], "greenfield")
+        self.assertEqual(res_active.returncode, 0)
 
-        # 2. One-shot (<=2 docs, no stages)
-        oneshot = self.test_dir / "oneshot"
-        oneshot.mkdir()
-        (oneshot / "notes.md").write_text("# Quick summary\n", encoding="utf-8")
-        co, outo, _ = QuietResult.run(
-            scaffold_workspace.main, ["inventory", "--dir", str(oneshot), "--json"]
-        )
-        self.assertEqual(co, 0)
-        self.assertEqual(json.loads(outo)["recommended_mode"], "one-shot")
+        write_utf8(self.ws / "CLAUDE.md", "# local\n")
+        res_active_only = run_cli("detect", "--dir", str(self.ws), "--active-only", "--fail-if-empty")
+        self.assertEqual(res_active_only.returncode, 1)
 
-        # 3. Engineering redirect (code manifest + >=3 code files)
-        eng = self.test_dir / "eng"
-        eng.mkdir()
-        (eng / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
-        for i in range(3):
-            (eng / f"mod_{i}.py").write_text("x = 1\n", encoding="utf-8")
-        ce, oute, _ = QuietResult.run(
-            scaffold_workspace.main, ["inventory", "--dir", str(eng), "--json"]
-        )
-        self.assertEqual(ce, 0)
-        self.assertEqual(json.loads(oute)["recommended_mode"], "engineering-redirect")
+    def test_detect_missing_dir_exits_2(self) -> None:
+        res = run_cli("detect", "--dir", str(self.ws / "missing"))
+        self.assertEqual(res.returncode, 2)
 
-        # 4. Managed workspace -> brownfield even if scripts exist
-        ws = self.test_dir / "ws"
-        QuietResult.run(scaffold_workspace.main, ["init", "--dir", str(ws), "--name", "brown"])
-        QuietResult.run(scaffold_workspace.main, ["link", "--dir", str(ws), "--tools", "agents,claude"])
-        (ws / "GEMINI.md").write_text("<!-- WORKSPACE CONTEXT START -->\nhalf\n", encoding="utf-8")
-        snapshot = sorted(p.relative_to(ws).as_posix() for p in ws.rglob("*"))
-        cw, outw, errw = QuietResult.run(
-            scaffold_workspace.main, ["inventory", "--dir", str(ws), "--json"]
-        )
-        self.assertEqual(cw, 0, errw)
-        data = json.loads(outw)
+
+class TestInventory(WorkspaceTestCase):
+    def test_inventory_greenfield_on_empty_dir(self) -> None:
+        res = run_cli("inventory", "--dir", str(self.ws), "--json")
+        self.assertEqual(res.returncode, 0)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["recommended_mode"], "greenfield")
+        self.assertEqual(data["knowledge_file_count"], 0)
+        self.assertEqual(data["other_file_count"], 0)
+
+    def test_inventory_one_shot_counts_other_files_and_promotes_to_brownfield(self) -> None:
+        (self.ws / "a.png").write_bytes(b"PNG")
+        (self.ws / "b.bin").write_bytes(b"BIN")
+        res2 = run_cli("inventory", "--dir", str(self.ws), "--json")
+        self.assertEqual(res2.returncode, 0)
+        d2 = json.loads(res2.stdout)
+        self.assertEqual(d2["other_file_count"], 2)
+        self.assertEqual(d2["knowledge_file_count"], 0)
+        self.assertEqual(d2["recommended_mode"], "one-shot")
+
+        (self.ws / "c.dat").write_bytes(b"DATA")
+        res3 = run_cli("inventory", "--dir", str(self.ws), "--json")
+        d3 = json.loads(res3.stdout)
+        self.assertEqual(d3["other_file_count"], 3)
+        self.assertEqual(d3["recommended_mode"], "brownfield")
+
+    def test_inventory_pdf_counts_as_knowledge_not_other(self) -> None:
+        (self.ws / "whitepaper.pdf").write_bytes(b"%PDF-1.4\n")
+        data = json.loads(run_cli("inventory", "--dir", str(self.ws), "--json").stdout)
+        self.assertEqual(data["knowledge_file_count"], 1)
+        self.assertEqual(data["other_file_count"], 0)
+        self.assertEqual(data["recommended_mode"], "one-shot")
+
+    def test_inventory_brownfield_on_workspace_dirs_or_tool_configs(self) -> None:
+        (self.ws / "materials").mkdir()
+        d1 = json.loads(run_cli("inventory", "--dir", str(self.ws), "--json").stdout)
+        self.assertEqual(d1["recommended_mode"], "brownfield")
+
+        d_tool = self.ws / "with_tool"
+        d_tool.mkdir()
+        write_utf8(d_tool / "CLAUDE.md", "# manual\n")
+        d2 = json.loads(run_cli("inventory", "--dir", str(d_tool), "--json").stdout)
+        self.assertEqual(d2["recommended_mode"], "brownfield")
+
+    def test_inventory_engineering_redirect_vs_explicit_workspace(self) -> None:
+        write_utf8(self.ws / "package.json", "{}\n")
+        res = run_cli("inventory", "--dir", str(self.ws), "--json")
+        self.assertEqual(json.loads(res.stdout)["recommended_mode"], "engineering-redirect")
+
+        self.init_clean(self.ws)
+        res_after = run_cli("inventory", "--dir", str(self.ws), "--json")
+        self.assertEqual(json.loads(res_after.stdout)["recommended_mode"], "brownfield")
+
+    def test_inventory_docs_repo_with_github_workflows_not_redirected(self) -> None:
+        write_utf8(self.ws / ".github" / "workflows" / "docs.yml", "name: docs\n")
+        write_utf8(self.ws / "guide.md", "# Guide\n")
+        write_utf8(self.ws / "faq.md", "# FAQ\n")
+        data = json.loads(run_cli("inventory", "--dir", str(self.ws), "--json").stdout)
+        self.assertIn(".github/workflows", data["code_manifests"])
+        self.assertEqual(data["code_file_count"], 0)
         self.assertEqual(data["recommended_mode"], "brownfield")
-        tool_status = {entry["path"]: entry["status"] for entry in data["tool_files"]}
-        self.assertEqual(tool_status["AGENTS.md"], "managed")
-        self.assertEqual(tool_status["CLAUDE.md"], "managed")
-        self.assertEqual(tool_status["GEMINI.md"], "corrupted-markers")
-        self.assertEqual(snapshot, sorted(p.relative_to(ws).as_posix() for p in ws.rglob("*")))
 
-        # 5. Walk truncation (>5000 files) forces brownfield and warns on stderr
-        big = self.test_dir / "big"
-        big.mkdir()
-        fake_walk = [(str(big), [], [f"doc_{i}.txt" for i in range(5005)])]
-        with mock.patch.object(os, "walk", return_value=fake_walk):
-            cb, outb, errb = QuietResult.run(
-                scaffold_workspace.main, ["inventory", "--dir", str(big), "--json"]
-            )
-        self.assertEqual(cb, 0)
-        self.assertIn("[WARN]", errb)
-        parsed = json.loads(outb)
-        self.assertTrue(parsed["walk_truncated"])
-        self.assertEqual(parsed["recommended_mode"], "brownfield")
+    def test_inventory_json_data_in_materials_stays_non_code(self) -> None:
+        write_utf8(self.ws / "materials" / "survey.json", '{"rows": []}\n')
+        write_utf8(self.ws / "materials" / "notes.md", "# Notes\n")
+        write_utf8(self.ws / "materials" / "notes2.md", "# Notes 2\n")
+        out = run_cli("inventory", "--dir", str(self.ws), "--json")
+        self.assertEqual(out.returncode, 0)
+        self.assertTrue(out.stdout.strip())
+        data = json.loads(out.stdout)
+        self.assertEqual(data["code_file_count"], 0)
+        self.assertGreaterEqual(data["knowledge_file_count"], 2)
+
+    def test_inventory_walk_truncated_warning_and_human_output(self) -> None:
+        write_utf8(self.ws / "CLAUDE.md", f"{sw.WORKSPACE_START_MARKER}\n@CONTEXT.md\n")
+        fake_walk = [(str(self.ws), [], [f"f{i}.md" for i in range(5005)])]
+        with mock.patch("os.walk", return_value=iter(fake_walk)):
+            rep = sw.collect_workspace_inventory(self.ws, env=clean_env())
+        self.assertTrue(rep["walk_truncated"])
+
+        res_human = run_cli("inventory", "--dir", str(self.ws))
+        self.assertEqual(res_human.returncode, 0)
+        self.assertIn("other file(s)", res_human.stdout)
+        self.assertIn("[corrupted-markers] CLAUDE.md", res_human.stdout)
+
+    def test_inventory_skips_node_modules_and_venv(self) -> None:
+        write_utf8(self.ws / "node_modules" / "pkg" / "index.js", "console.log(1)\n")
+        write_utf8(self.ws / ".venv" / "lib" / "mod.py", "x = 1\n")
+        write_utf8(self.ws / "notes.md", "# note\n")
+        data = json.loads(run_cli("inventory", "--dir", str(self.ws), "--json").stdout)
+        self.assertEqual(data["code_file_count"], 0)
+        self.assertEqual(data["recommended_mode"], "one-shot")
 
 
-class TestLinkAndUnlink(IsolatedEnvTestCase):
-    """Verify consent-gated tool pointer linking, dry-run parity, and safe unlinking."""
+class TestLinkAndUnlink(WorkspaceTestCase):
+    def test_link_missing_tools_exits_2_and_empty_tools_exits_1(self) -> None:
+        self.init_clean(self.ws)
+        self.assertEqual(run_cli("link", "--dir", str(self.ws)).returncode, 2)
+        self.assertEqual(run_cli("link", "--dir", str(self.ws), "--tools", " , ").returncode, 1)
 
-    def test_tools_flag_required(self):
-        with contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit) as ctx:
-                scaffold_workspace.main(["link", "--dir", str(self.test_dir)])
-            self.assertEqual(ctx.exception.code, 2)
+    def test_link_atomicity_on_mixed_valid_and_unknown_tools(self) -> None:
+        self.init_clean(self.ws)
+        res = run_cli("link", "--dir", str(self.ws), "--tools", "agents,bogus")
+        self.assertEqual(res.returncode, 1)
+        self.assertFalse((self.ws / "AGENTS.md").exists())
 
-    def test_link_preserves_custom_content_dry_run_parity_and_unlink(self):
-        QuietResult.run(
-            scaffold_workspace.main,
-            ["init", "--dir", str(self.test_dir), "--name", "link-demo", "--lang", "en"],
+    def test_current_symmetry_never_adds_or_strips_agents_implicitly(self) -> None:
+        self.init_clean(self.ws)
+        write_utf8(self.ws / "AGENTS.md", "# Pre-existing\n")
+
+        lnk = run_cli(
+            "link", "--dir", str(self.ws), "--tools", "current", "--strict",
+            env_overrides={"CLAUDE_CODE": "1"},
         )
-        claude_path = self.test_dir / "CLAUDE.md"
-        claude_path.write_text("# Personal Notes\n- Always cite sources.\n", encoding="utf-8")
+        self.assertEqual(lnk.returncode, 0, lnk.stderr)
+        self.assertTrue((self.ws / "CLAUDE.md").is_file())
+        self.assertEqual(read_utf8(self.ws / "AGENTS.md"), "# Pre-existing\n")
 
-        # Strict abort if CONTEXT.md missing
-        missing_ctx_dir = self.test_dir / "no_ctx"
-        missing_ctx_dir.mkdir()
-        c_abort, _oa, ea = QuietResult.run(
-            scaffold_workspace.main,
-            ["link", "--dir", str(missing_ctx_dir), "--tools", "claude", "--strict"],
+        self.assertEqual(run_cli("link", "--dir", str(self.ws), "--tools", "agents").returncode, 0)
+        unlnk = run_cli(
+            "unlink", "--dir", str(self.ws), "--tools", "current",
+            env_overrides={"CLAUDE_CODE": "1"},
         )
-        self.assertEqual(c_abort, 1)
-        self.assertIn("linking aborted", ea.lower())
-        self.assertFalse((missing_ctx_dir / "CLAUDE.md").exists())
+        self.assertEqual(unlnk.returncode, 0)
+        self.assertFalse((self.ws / "CLAUDE.md").exists())
+        self.assertIn(sw.WORKSPACE_START_MARKER, read_utf8(self.ws / "AGENTS.md"))
 
-        # Dry-run writes nothing, then real link produces exact planned size
-        c_dry, out_dry, _ = QuietResult.run(
-            scaffold_workspace.main,
-            ["link", "--dir", str(self.test_dir), "--tools", "agents,claude,cursor", "--strict", "--dry-run"],
+    def test_auto_includes_agents_only_when_agents_file_exists(self) -> None:
+        self.init_clean(self.ws)
+        res1 = run_cli(
+            "link", "--dir", str(self.ws), "--tools", "auto", "--strict",
+            env_overrides={"CLAUDE_CODE": "1"},
         )
-        self.assertEqual(c_dry, 0)
-        self.assertIn("[DRY-RUN]", out_dry)
-        self.assertFalse((self.test_dir / "AGENTS.md").exists())
-        self.assertFalse((self.test_dir / ".cursor" / "rules" / "workspace-context.mdc").exists())
+        self.assertEqual(res1.returncode, 0)
+        self.assertFalse((self.ws / "AGENTS.md").exists())
 
-        c_real, _or, er = QuietResult.run(
-            scaffold_workspace.main,
-            ["link", "--dir", str(self.test_dir), "--tools", "agents,claude,cursor", "--strict"],
+        write_utf8(self.ws / "AGENTS.md", "# Team Agents\n")
+        res2 = run_cli(
+            "link", "--dir", str(self.ws), "--tools", "auto", "--strict",
+            env_overrides={"CLAUDE_CODE": "1"},
         )
-        self.assertEqual(c_real, 0, er)
+        self.assertEqual(res2.returncode, 0)
+        self.assertIn(sw.WORKSPACE_START_MARKER, read_utf8(self.ws / "AGENTS.md"))
 
-        claude_after = claude_path.read_text(encoding="utf-8")
-        self.assertTrue(claude_after.startswith("# Personal Notes"))
-        self.assertIn("@CONTEXT.md", claude_after)
-        self.assertIn("alwaysApply: true", (self.test_dir / ".cursor" / "rules" / "workspace-context.mdc").read_text(encoding="utf-8"))
+    def test_dry_run_predicts_exact_utf8_bytes_for_link_and_unlink(self) -> None:
+        self.init_clean(self.ws)
+        write_utf8(self.ws / "CLAUDE.md", "# My Custom Header\n- rule 1\n")
 
-        # Unknown tool fails exit 1
-        c_unk, _ou, eu = QuietResult.run(
-            scaffold_workspace.main,
-            ["link", "--dir", str(self.test_dir), "--tools", "bogus"],
+        dry_link = run_cli("link", "--dir", str(self.ws), "--tools", "claude", "--dry-run")
+        self.assertEqual(dry_link.returncode, 0)
+        m = re.search(r"\((\d+) -> (\d+) bytes", dry_link.stdout)
+        self.assertIsNotNone(m, dry_link.stdout)
+        predicted_after_link = int(m.group(2))
+        self.assertEqual(read_utf8(self.ws / "CLAUDE.md"), "# My Custom Header\n- rule 1\n")
+
+        self.assertEqual(run_cli("link", "--dir", str(self.ws), "--tools", "claude").returncode, 0)
+        actual_bytes = len((self.ws / "CLAUDE.md").read_bytes())
+        self.assertEqual(actual_bytes, predicted_after_link)
+
+        dry_unlink = run_cli("unlink", "--dir", str(self.ws), "--tools", "claude", "--dry-run")
+        m_u = re.search(r"\((\d+) -> (\d+) bytes", dry_unlink.stdout)
+        self.assertIsNotNone(m_u, dry_unlink.stdout)
+        predicted_after_unlink = int(m_u.group(2))
+
+        self.assertEqual(run_cli("unlink", "--dir", str(self.ws), "--tools", "claude").returncode, 0)
+        self.assertEqual(len((self.ws / "CLAUDE.md").read_bytes()), predicted_after_unlink)
+
+    def test_single_blank_line_separator_and_idempotency(self) -> None:
+        self.init_clean(self.ws)
+        write_utf8(self.ws / "CLAUDE.md", "# Header\n")
+        self.assertEqual(run_cli("link", "--dir", str(self.ws), "--tools", "claude").returncode, 0)
+        first = read_utf8(self.ws / "CLAUDE.md")
+        self.assertNotIn("\n\n\n", first)
+
+        self.assertEqual(run_cli("link", "--dir", str(self.ws), "--tools", "claude").returncode, 0)
+        self.assertEqual(read_utf8(self.ws / "CLAUDE.md"), first)
+
+    def test_preserves_custom_prose_and_hybrid_rules_markers(self) -> None:
+        self.init_clean(self.ws)
+        initial = (
+            "# Top Notes\n\n"
+            "<!-- RULES START -->\nFollow TDD.\n<!-- RULES END -->\n\n"
+            "# Bottom Notes\n"
         )
-        self.assertEqual(c_unk, 1)
-        self.assertIn("Unknown tool key", eu)
+        write_utf8(self.ws / "CLAUDE.md", initial)
+        self.assertEqual(run_cli("link", "--dir", str(self.ws), "--tools", "claude").returncode, 0)
+        linked = read_utf8(self.ws / "CLAUDE.md")
+        self.assertIn("<!-- RULES START -->\nFollow TDD.\n<!-- RULES END -->", linked)
+        self.assertIn(sw.WORKSPACE_START_MARKER, linked)
 
-        # Unlink keeps CLAUDE.md custom notes and deletes pure AGENTS.md and cursor file/dirs
-        c_un, _oun, eun = QuietResult.run(
-            scaffold_workspace.main,
-            ["unlink", "--dir", str(self.test_dir), "--tools", "agents,claude,cursor"],
-        )
-        self.assertEqual(c_un, 0, eun)
-        self.assertEqual(claude_path.read_text(encoding="utf-8").strip(), "# Personal Notes\n- Always cite sources.")
-        self.assertFalse((self.test_dir / "AGENTS.md").exists())
-        self.assertFalse((self.test_dir / ".cursor").exists())
-        self.assertTrue(self.test_dir.is_dir())
+        self.assertEqual(run_cli("unlink", "--dir", str(self.ws), "--tools", "claude").returncode, 0)
+        unlinked = read_utf8(self.ws / "CLAUDE.md")
+        self.assertNotIn(sw.WORKSPACE_START_MARKER, unlinked)
+        self.assertIn("<!-- RULES START -->\nFollow TDD.\n<!-- RULES END -->", unlinked)
+        self.assertIn("# Top Notes", unlinked)
+        self.assertIn("# Bottom Notes", unlinked)
 
+    def test_cursor_mdc_creates_and_upgrades_always_apply_false_preserving_extra_keys(self) -> None:
+        self.init_clean(self.ws)
+        mdc = self.ws / ".cursor" / "rules" / "workspace-context.mdc"
+        write_utf8(mdc, "---\ndescription: keep-me\nalwaysApply: false\n---\n\n# User Cursor Rule\n")
 
-class TestAuditCommand(IsolatedEnvTestCase):
-    """Verify CommonMark link audit, stage gate verification, placeholder checks, and budgets."""
+        res = run_cli("link", "--dir", str(self.ws), "--tools", "cursor", "--strict")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        content = read_utf8(mdc)
+        self.assertIn("description: keep-me", content)
+        self.assertIn("alwaysApply: true", content)
+        self.assertNotIn("alwaysApply: false", content)
+        self.assertIn("# User Cursor Rule", content)
+        aud = run_cli("audit", "--dir", str(self.ws), "--strict")
+        self.assertEqual(aud.returncode, 0, aud.stdout + aud.stderr)
 
-    def test_audit_passes_valid_workspace_and_ignores_code_and_comments(self):
-        QuietResult.run(
-            scaffold_workspace.main,
-            ["init", "--dir", str(self.test_dir), "--name", "audit-ok", "--lang", "en"],
-        )
-        QuietResult.run(
-            scaffold_workspace.main,
-            ["link", "--dir", str(self.test_dir), "--tools", "agents,claude,gemini", "--strict"],
-        )
-        docs = self.test_dir / "materials"
-        (docs / "guide(v1).md").write_text("# v1\n", encoding="utf-8")
-        (docs / "my notes.md").write_text("# spaces\n", encoding="utf-8")
+    def test_unlink_cursor_mdc_prunes_empty_dirs_but_keeps_custom_metadata(self) -> None:
+        self.init_clean(self.ws)
+        self.assertEqual(run_cli("link", "--dir", str(self.ws), "--tools", "cursor").returncode, 0)
+        mdc = self.ws / ".cursor" / "rules" / "workspace-context.mdc"
+        self.assertTrue(mdc.is_file())
+        self.assertEqual(run_cli("unlink", "--dir", str(self.ws), "--tools", "cursor").returncode, 0)
+        self.assertFalse((self.ws / ".cursor").exists())
 
-        with (self.test_dir / "CLAUDE.md").open("a", encoding="utf-8") as fh:
-            fh.write(
-                "\n"
-                "[parens](materials/guide(v1).md)\n"
-                "[spaces](<materials/my notes.md> 'title')\n"
-                "Inline `[fake](missing.md)` ignored.\n"
-                "<!-- [commented](missing.md) ignored -->\n"
-                "```[inline-triple](missing.md)``` ignored.\n"
-            )
+        write_utf8(mdc, "---\ndescription: keep\nalwaysApply: true\n---\n")
+        self.assertEqual(run_cli("link", "--dir", str(self.ws), "--tools", "cursor").returncode, 0)
+        self.assertEqual(run_cli("unlink", "--dir", str(self.ws), "--tools", "cursor").returncode, 0)
+        self.assertTrue(mdc.is_file())
+        self.assertIn("description: keep", read_utf8(mdc))
 
-        code, out, err = QuietResult.run(
-            scaffold_workspace.main, ["audit", "--dir", str(self.test_dir), "--strict"]
-        )
-        self.assertEqual(code, 0, out + err)
-
-    def test_audit_catches_links_stage_gates_placeholders_pointer_drift_and_budgets(self):
-        QuietResult.run(
-            scaffold_workspace.main,
-            ["init", "--dir", str(self.test_dir), "--name", "audit-fail", "--lang", "en"],
-        )
-        QuietResult.run(
-            scaffold_workspace.main,
-            ["link", "--dir", str(self.test_dir), "--tools", "agents,claude", "--strict"],
-        )
-
-        # 1. Broken badge link, @MISSING.MD, and real broken link after triple backticks
-        (self.test_dir / "CLAUDE.md").write_text(
-            "```[span](ignored.md)```\n"
-            "[![badge](https://example.com/b.svg)](materials/missing_badge.md)\n"
-            "@MISSING.MD\n"
-            "@../escape.md\n",
-            encoding="utf-8",
-        )
-        c1, out1, _ = QuietResult.run(
-            scaffold_workspace.main, ["audit", "--dir", str(self.test_dir)]
-        )
-        self.assertEqual(c1, 1)
-        self.assertIn("missing_badge.md", out1)
-        self.assertIn("MISSING.MD", out1)
-        self.assertIn("escapes workspace root", out1)
-
-        # Restore clean CLAUDE.md pointer, then drift AGENTS.md pointer block
-        QuietResult.run(
-            scaffold_workspace.main,
-            ["link", "--dir", str(self.test_dir), "--tools", "claude", "--strict"],
-        )
-        agents_text = (self.test_dir / "AGENTS.md").read_text(encoding="utf-8")
-        (self.test_dir / "AGENTS.md").write_text(
-            agents_text.replace("STATUS.md", "CONTEXT.md"), encoding="utf-8"
-        )
-        c_drift, out_drift, _ = QuietResult.run(
-            scaffold_workspace.main, ["audit", "--dir", str(self.test_dir), "--tools", "agents"]
-        )
-        self.assertEqual(c_drift, 1)
-        self.assertIn("out of sync", out_drift)
-
-        # Restore AGENTS.md, test empty --tools and missing requested tool under --strict
-        QuietResult.run(
-            scaffold_workspace.main,
-            ["link", "--dir", str(self.test_dir), "--tools", "agents", "--strict"],
-        )
-        for empty_tools in ("", "   "):
-            c_emp, out_emp, _ = QuietResult.run(
-                scaffold_workspace.main, ["audit", "--dir", str(self.test_dir), "--tools", empty_tools]
-            )
-            self.assertEqual(c_emp, 1)
-            self.assertIn("No tool targets specified", out_emp)
-
-        c_miss_tool, _, err_mt = QuietResult.run(
-            scaffold_workspace.main, ["audit", "--dir", str(self.test_dir), "--tools", "gemini", "--strict"]
-        )
-        self.assertEqual(c_miss_tool, 1)
-        self.assertIn("does not exist", err_mt)
-
-        # Missing required stage section and orphan stage dir
-        stage1_ctx = self.test_dir / "stages" / "01-intake" / "CONTEXT.md"
-        stage1_ctx.write_text("# Stage 01\nOnly prose, missing required sections.\n", encoding="utf-8")
-        orphan = self.test_dir / "stages" / "99-orphan"
-        orphan.mkdir()
-        (orphan / "CONTEXT.md").write_text("## Inputs\n## Outputs\n## Quality Gate\n", encoding="utf-8")
-        c_gate, out_gate, err_gate = QuietResult.run(
-            scaffold_workspace.main, ["audit", "--dir", str(self.test_dir), "--strict"]
-        )
-        self.assertEqual(c_gate, 1)
-        self.assertIn("missing required stage section", out_gate)
-        self.assertIn("99-orphan", err_gate)
-
-        # Unresolved placeholder warning vs normal [TODO]
-        shutil.rmtree(orphan)
-        QuietResult.run(
-            scaffold_workspace.main,
-            ["init", "--dir", str(self.test_dir), "--name", "audit-fail", "--lang", "en", "--force"],
-        )
-        with (self.test_dir / "STATUS.md").open("a", encoding="utf-8") as fh:
-            fh.write("\n[TODO] ordinary note\n[UNFILLED_SLOT_VALUE]\n")
-        c_ph, _op, err_ph = QuietResult.run(
-            scaffold_workspace.main, ["audit", "--dir", str(self.test_dir), "--strict"]
-        )
-        self.assertEqual(c_ph, 1)
-        self.assertIn("UNFILLED_SLOT_VALUE", err_ph)
-        self.assertNotIn("[TODO]", err_ph)
-
-        # Budget thresholds
-        c_tok, _ot, err_tok = QuietResult.run(
-            scaffold_workspace.main, ["audit", "--dir", str(self.test_dir), "--max-tokens", "5", "--strict"]
-        )
-        self.assertEqual(c_tok, 1)
-        self.assertIn("budget", err_tok)
-
-
-class TestSecurityAndHardening(IsolatedEnvTestCase):
-    """Verify symlink escapes/loops, I/O exit codes, marker repair, and numeric checks."""
-
-    def test_symlink_escapes_and_loops_blocked_across_commands(self):
-        outside = Path(tempfile.mkdtemp(prefix="ws_arch_outside_"))
-        self.addCleanup(shutil.rmtree, outside, True)
-        outside_md = outside / "secret.md"
-        outside_md.write_text("# Outside\n<!-- WORKSPACE CONTEXT START -->\nx\n<!-- WORKSPACE CONTEXT END -->\n", encoding="utf-8")
-
-        # Escaping _workspace symlink in init
-        ws_esc = self.test_dir / "ws_esc"
-        ws_esc.mkdir()
-        self._symlink(ws_esc / "_workspace", outside, target_is_directory=True)
-        ci, _oi, ei = QuietResult.run(
-            scaffold_workspace.main, ["init", "--dir", str(ws_esc), "--name", "esc"]
-        )
-        self.assertEqual(ci, 2)
-        self.assertFalse((outside / "brief.md").exists())
-        self.assertIn("outside", ei)
-
-        # Escaping broken symlink in link & audit, and existing escaping symlink in unlink/inventory
-        ws = self.test_dir / "ws"
-        QuietResult.run(scaffold_workspace.main, ["init", "--dir", str(ws), "--name", "ok"])
-        self._symlink(ws / "GEMINI.md", "../outside_leak.txt")
-        self.assertEqual(
-            QuietResult.run(scaffold_workspace.main, ["link", "--dir", str(ws), "--tools", "gemini"])[0],
-            2,
-        )
-        self.assertFalse((self.test_dir / "outside_leak.txt").exists())
-        self.assertEqual(
-            QuietResult.run(scaffold_workspace.main, ["audit", "--dir", str(ws)])[0],
-            2,
-        )
-        (ws / "GEMINI.md").unlink()
-        self._symlink(ws / "CLAUDE.md", outside_md)
-        self.assertEqual(
-            QuietResult.run(scaffold_workspace.main, ["unlink", "--dir", str(ws), "--tools", "claude"])[0],
-            2,
-        )
-        self.assertEqual(
-            QuietResult.run(scaffold_workspace.main, ["inventory", "--dir", str(ws)])[0],
-            2,
-        )
-        self.assertIn("# Outside", outside_md.read_text(encoding="utf-8"))
-
-        # Symlink loop inside links & target paths handled without RuntimeError
-        (ws / "CLAUDE.md").unlink()
-        self._symlink(ws / "loop_a.md", "loop_b.md")
-        self._symlink(ws / "loop_b.md", "loop_a.md")
-        (ws / "CLAUDE.md").write_text("[loop](loop_a.md)\n", encoding="utf-8")
-        c_loop_audit, out_la, _ = QuietResult.run(
-            scaffold_workspace.main, ["audit", "--dir", str(ws)]
-        )
-        self.assertEqual(c_loop_audit, 1)
-        self.assertIn("cannot resolve link", out_la)
-
-        self._symlink(ws / "GEMINI.md", "loop_a.md")
-        self.assertEqual(
-            QuietResult.run(scaffold_workspace.main, ["link", "--dir", str(ws), "--tools", "gemini"])[0],
-            2,
-        )
-
-    def test_internal_cursor_rules_symlink_pointer_round_trip(self):
-        QuietResult.run(
-            scaffold_workspace.main,
-            ["init", "--dir", str(self.test_dir), "--lang", "en", "--name", "cur-sym"],
-        )
-        (self.test_dir / "cur").mkdir()
-        (self.test_dir / ".cursor").mkdir()
-        self._symlink(self.test_dir / ".cursor" / "rules", self.test_dir / "cur", target_is_directory=True)
-
-        cl, _ol, el = QuietResult.run(
-            scaffold_workspace.main,
-            ["link", "--dir", str(self.test_dir), "--tools", "agents,cursor", "--strict"],
-        )
-        self.assertEqual(cl, 0, el)
-        mdc = (self.test_dir / "cur" / "workspace-context.mdc").read_text(encoding="utf-8")
-        self.assertIn("[CONTEXT.md](../CONTEXT.md)", mdc)
-        self.assertNotIn("../../CONTEXT.md", mdc)
-
-        ca, oa, ea = QuietResult.run(
-            scaffold_workspace.main, ["audit", "--dir", str(self.test_dir), "--strict"]
-        )
-        self.assertEqual(ca, 0, oa + ea)
-
-    def test_io_errors_dir_collisions_marker_repair_and_negative_ints(self):
-        regular = self.test_dir / "file.txt"
-        regular.write_text("hi\n", encoding="utf-8")
-        missing = self.test_dir / "nope"
-        for argv in (
-            ["init", "--dir", str(regular)],
-            ["add-stage", "--dir", str(regular), "--name", "s1"],
-            ["inventory", "--dir", str(regular)],
-            ["detect", "--dir", str(regular)],
-            ["link", "--dir", str(regular), "--tools", "claude"],
-            ["unlink", "--dir", str(regular), "--tools", "claude"],
-            ["audit", "--dir", str(regular)],
-            ["add-stage", "--dir", str(missing), "--name", "s1"],
-            ["link", "--dir", str(missing), "--tools", "claude"],
-            ["audit", "--dir", str(missing)],
-        ):
-            with self.subTest(argv=argv):
-                self.assertEqual(QuietResult.run(scaffold_workspace.main, argv)[0], 2)
-
-        # Non-UTF-8 CONTEXT.md -> exit 2
-        QuietResult.run(scaffold_workspace.main, ["init", "--dir", str(self.test_dir), "--name", "enc"])
-        (self.test_dir / "CONTEXT.md").write_bytes("非UTF8".encode("gbk"))
-        self.assertEqual(
-            QuietResult.run(scaffold_workspace.main, ["audit", "--dir", str(self.test_dir)])[0],
-            2,
-        )
-
-        # Restore valid CONTEXT.md and test directory collision + marker repair
-        QuietResult.run(
-            scaffold_workspace.main,
-            ["init", "--dir", str(self.test_dir), "--name", "enc", "--force"],
-        )
-        (self.test_dir / "GEMINI.md").mkdir()
-        self.assertEqual(
-            QuietResult.run(scaffold_workspace.main, ["link", "--dir", str(self.test_dir), "--tools", "gemini"])[0],
-            2,
-        )
-        self.assertEqual(
-            QuietResult.run(scaffold_workspace.main, ["unlink", "--dir", str(self.test_dir), "--tools", "gemini"])[0],
-            2,
-        )
-        (self.test_dir / "GEMINI.md").rmdir()
-
-        # Reversed / duplicate / unclosed markers
-        claude_path = self.test_dir / "CLAUDE.md"
-        broken = (
-            "# Notes\n"
-            f"{scaffold_workspace.WORKSPACE_END_MARKER}\nstale\n"
-            f"{scaffold_workspace.WORKSPACE_START_MARKER}\n"
-            f"{scaffold_workspace.WORKSPACE_END_MARKER}\n"
-            f"{scaffold_workspace.WORKSPACE_START_MARKER}\nhalf\n"
-        )
-        claude_path.write_text(broken, encoding="utf-8")
-        self.assertEqual(
-            QuietResult.run(scaffold_workspace.main, ["audit", "--dir", str(self.test_dir), "--tools", "claude"])[0],
-            1,
-        )
-        cu, _ou, eu = QuietResult.run(
-            scaffold_workspace.main, ["unlink", "--dir", str(self.test_dir), "--tools", "claude"]
-        )
-        self.assertEqual(cu, 0)
-        self.assertIn("[WARN]", eu)
-        self.assertEqual(claude_path.read_text(encoding="utf-8"), broken)
-
-        self.assertEqual(
-            QuietResult.run(scaffold_workspace.main, ["link", "--dir", str(self.test_dir), "--tools", "claude", "--strict"])[0],
-            0,
-        )
-        repaired = claude_path.read_text(encoding="utf-8")
-        self.assertEqual(repaired.count(scaffold_workspace.WORKSPACE_START_MARKER), 1)
-        self.assertEqual(repaired.count(scaffold_workspace.WORKSPACE_END_MARKER), 1)
-        self.assertIn("# Notes", repaired)
-        self.assertEqual(
-            QuietResult.run(scaffold_workspace.main, ["audit", "--dir", str(self.test_dir), "--strict"])[0],
-            0,
-        )
-
-        # Unwritable parent dir on unlink -> exit 2 cleanly via WorkspaceIOError
-        if os.name == "posix" and os.geteuid() != 0:
-            ro_ws = self.test_dir / "ro_ws"
-            QuietResult.run(scaffold_workspace.main, ["init", "--dir", str(ro_ws), "--name", "ro"])
-            QuietResult.run(scaffold_workspace.main, ["link", "--dir", str(ro_ws), "--tools", "cursor"])
-            rules_dir = ro_ws / ".cursor" / "rules"
-            self.chmod_restore.append((rules_dir, 0o755))
-            os.chmod(rules_dir, 0o555)
-            c_ro, _o_ro, e_ro = QuietResult.run(
-                scaffold_workspace.main, ["unlink", "--dir", str(ro_ws), "--tools", "cursor"]
-            )
-            self.assertEqual(c_ro, 2)
-            self.assertIn("Cannot delete", e_ro)
-
-        # Negative numeric args
-        for bad_cli in (
-            ["audit", "--dir", str(self.test_dir), "--max-l0-lines", "-1"],
-            ["audit", "--dir", str(self.test_dir), "--max-stage-lines", "-1"],
-            ["audit", "--dir", str(self.test_dir), "--max-tokens", "-1"],
-        ):
-            with contextlib.redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit) as ctx:
-                    scaffold_workspace.main(bad_cli)
-                self.assertEqual(ctx.exception.code, 2)
-
-
-class TestDocumentationContracts(unittest.TestCase):
-    """Guard metadata parity, README anchors/trees, narrow tool sets, and working example."""
-
-    def test_declared_version_matches_skill_metadata_and_no_console_script(self):
-        pyproject = (SKILL_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        skill_md = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
-
-        self.assertNotIn("[project.scripts]", pyproject)
-        fm_match = re.match(r"^---\n(.*?)\n---\n", skill_md, re.DOTALL)
-        self.assertIsNotNone(fm_match)
-        py_ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject)
-        sk_ver = re.search(r'(?m)^[ \t]+version\s*:\s*"([^"]+)"', fm_match.group(1))
-        self.assertIsNotNone(py_ver)
-        self.assertIsNotNone(sk_ver)
-        self.assertEqual(py_ver.group(1), sk_ver.group(1))
-        self.assertIn("jnnmia/project-architect", skill_md)
-        self.assertIn("退出码契约", skill_md)
-
-    def test_shipped_templates_never_reference_cli_script(self):
-        for tmpl in sorted((SKILL_ROOT / "assets" / "templates").glob("*.md")):
-            with self.subTest(template=tmpl.name):
-                self.assertNotIn("scaffold_workspace.py", tmpl.read_text(encoding="utf-8"))
-
-    def test_readme_toc_anchors_and_topology_trees(self):
-        expected_templates = {p.name for p in (SKILL_ROOT / "assets" / "templates").glob("*.md")}
-        expected_refs = {p.name for p in (SKILL_ROOT / "references").glob("*.md")}
-
-        for doc_name, toc_heading in (("README.md", "## 目录"), ("README.en.md", "## Table of Contents")):
-            text = (SKILL_ROOT / doc_name).read_text(encoding="utf-8")
-            self.assertIn(toc_heading, text)
-            after_toc = text.split(toc_heading, 1)[1]
-            toc_body = after_toc.split("\n---", 1)[0]
-            anchors = re.findall(r"\[[^\]]+\]\(#([^)]+)\)", toc_body)
-            self.assertGreater(len(anchors), 5)
-
-            no_fences = scaffold_workspace._strip_fenced_code_blocks(text)
-            headings = re.findall(r"(?m)^#{1,6}\s+(.+?)\s*$", no_fences)
-            slugs = {
-                re.sub(r"[^\w\s-]", "", h.strip().lower()).replace(" ", "-")
-                for h in headings
-            }
-            for anchor in anchors:
-                with self.subTest(doc=doc_name, anchor=anchor):
-                    self.assertIn(anchor, slugs, f"{doc_name} TOC anchor '#{anchor}' has no matching heading")
-
-            blocks = text.split("```text")
-            tree = blocks[-1].split("```", 1)[0] if len(blocks) > 1 else ""
-            for tmpl in sorted(expected_templates):
-                self.assertIn(tmpl, tree)
-            for ref in sorted(expected_refs):
-                self.assertIn(ref, tree)
-
-            current_section = ""
-            for line in tree.splitlines():
-                if "references/" in line:
-                    current_section = "references"
-                    continue
-                if "assets/templates/" in line:
-                    current_section = "templates"
-                    continue
-                if (line.strip().startswith("├── ") or line.strip().startswith("└── ")) and "/" in line:
-                    current_section = ""
-                    continue
-                m = re.search(r"([A-Za-z0-9_.-]+\.md)\b", line)
-                if m and current_section in ("references", "templates"):
-                    fname = m.group(1)
-                    if current_section == "references":
-                        self.assertTrue((SKILL_ROOT / "references" / fname).is_file())
-                    else:
-                        self.assertTrue((SKILL_ROOT / "assets" / "templates" / fname).is_file())
-
-    def test_documented_tool_sets_stay_narrow(self):
-        pattern = re.compile(
-            r'--tools(?:\s+|=)(?:"([^"]+)"|\'([^\']+)\'|([a-zA-Z0-9_,-]+))'
-        )
-        docs = [
-            "SKILL.md",
-            "README.md",
-            "README.en.md",
-            "references/tool-pointer-mapping.md",
-            "references/brownfield-convergence-guide.md",
+    def test_link_lossless_repair_of_corrupted_markers(self) -> None:
+        self.init_clean(self.ws)
+        cases = [
+            f"Before A\n\n{sw.WORKSPACE_START_MARKER}\nstale chunk\nKeep After\n",
+            f"Keep Before\n\n{sw.WORKSPACE_END_MARKER}\nAfter B\n",
+            f"Top\n\n{sw.WORKSPACE_END_MARKER}\nMiddle Keep\n{sw.WORKSPACE_START_MARKER}\nTail Keep\n",
+            (
+                f"Header Keep\n\n{sw.WORKSPACE_START_MARKER}\nold1\n{sw.WORKSPACE_END_MARKER}\n\n"
+                f"Between Keep\n\n{sw.WORKSPACE_START_MARKER}\nold2\n{sw.WORKSPACE_END_MARKER}\nFooter Keep\n"
+            ),
         ]
-        matched = 0
-        for doc in docs:
-            text = (SKILL_ROOT / doc).read_text(encoding="utf-8")
-            for groups in pattern.findall(text):
-                value = next(g for g in groups if g)
-                keys = [k.strip() for k in value.split(",") if k.strip()]
-                matched += 1
-                with self.subTest(doc=doc, value=value):
-                    self.assertLessEqual(len(keys), 3)
-        self.assertGreater(matched, 0)
+        for idx, body in enumerate(cases):
+            with self.subTest(case=idx):
+                claude_file = self.ws / "CLAUDE.md"
+                write_utf8(claude_file, body)
+                res = run_cli("link", "--dir", str(self.ws), "--tools", "claude", "--strict")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                repaired = read_utf8(claude_file)
+                self.assertEqual(repaired.count(sw.WORKSPACE_START_MARKER), 1)
+                self.assertEqual(repaired.count(sw.WORKSPACE_END_MARKER), 1)
+                for keep in ("Keep After", "Keep Before", "After B", "Top", "Middle Keep", "Tail Keep", "Header Keep", "Between Keep", "Footer Keep"):
+                    if keep in body:
+                        self.assertIn(keep, repaired)
+                aud = run_cli("audit", "--dir", str(self.ws), "--strict")
+                self.assertEqual(aud.returncode, 0, aud.stdout + aud.stderr)
 
-    def test_market_research_example_passes_strict_audit(self):
-        example_dir = SKILL_ROOT / "examples" / "market-research"
-        code, out, err = QuietResult.run(
-            scaffold_workspace.main, ["audit", "--dir", str(example_dir), "--strict"]
+    def test_unlink_corrupted_markers_warns_and_preserves_prose(self) -> None:
+        self.init_clean(self.ws)
+        broken = f"Important Note\n\n{sw.WORKSPACE_START_MARKER}\nnot closed\n"
+        write_utf8(self.ws / "CLAUDE.md", broken)
+        res = run_cli("unlink", "--dir", str(self.ws), "--tools", "claude")
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("[WARN]", res.stderr)
+        self.assertEqual(read_utf8(self.ws / "CLAUDE.md"), broken)
+
+    def test_link_and_unlink_internal_symlink_resolves_relative_and_safe_unlink(self) -> None:
+        self.init_clean(self.ws)
+        notes_dir = self.ws / "notes"
+        real_claude = notes_dir / "shared-claude.md"
+        write_utf8(real_claude, "")
+        symlink_claude = self.ws / "CLAUDE.md"
+        self.make_symlink(symlink_claude, real_claude)
+
+        lnk = run_cli("link", "--dir", str(self.ws), "--tools", "claude", "--strict")
+        self.assertEqual(lnk.returncode, 0, lnk.stderr)
+        self.assertIn("@../CONTEXT.md", read_utf8(real_claude))
+        aud = run_cli("audit", "--dir", str(self.ws), "--strict")
+        self.assertEqual(aud.returncode, 0, aud.stderr + aud.stdout)
+
+        unlnk = run_cli("unlink", "--dir", str(self.ws), "--tools", "claude")
+        self.assertEqual(unlnk.returncode, 0)
+        self.assertFalse(symlink_claude.exists() or symlink_claude.is_symlink())
+        self.assertTrue(notes_dir.is_dir())
+
+    def test_link_strict_requires_context_md_while_non_strict_warns(self) -> None:
+        res_strict = run_cli("link", "--dir", str(self.ws), "--tools", "agents", "--strict")
+        self.assertEqual(res_strict.returncode, 1)
+        self.assertFalse((self.ws / "AGENTS.md").exists())
+
+        res_warn = run_cli("link", "--dir", str(self.ws), "--tools", "agents")
+        self.assertEqual(res_warn.returncode, 0)
+        self.assertIn("[WARN]", res_warn.stderr)
+        self.assertTrue((self.ws / "AGENTS.md").is_file())
+
+    def test_link_ancestor_file_collision_fails_before_mutating(self) -> None:
+        self.init_clean(self.ws)
+        write_utf8(self.ws / ".cursor", "i am a regular file\n")
+        res = run_cli("link", "--dir", str(self.ws), "--tools", "agents,cursor")
+        self.assertEqual(res.returncode, 2)
+        self.assertFalse((self.ws / "AGENTS.md").exists())
+
+    def test_unlink_missing_file_skips_cleanly(self) -> None:
+        self.init_clean(self.ws)
+        res = run_cli("unlink", "--dir", str(self.ws), "--tools", "claude")
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("[SKIP]", res.stdout)
+
+    def test_marker_lines_ignore_markers_inside_fences_and_inline_code(self) -> None:
+        sample = (
+            "Prose with `"
+            + sw.WORKSPACE_START_MARKER
+            + "` inline.\n\n```markdown\n"
+            + sw.WORKSPACE_START_MARKER
+            + "\nfake\n"
+            + sw.WORKSPACE_END_MARKER
+            + "\n```\n"
         )
-        self.assertEqual(code, 0, out + err)
+        events = sw._find_marker_lines(sample, sw.WORKSPACE_START_MARKER, sw.WORKSPACE_END_MARKER)
+        self.assertEqual(events, [])
+
+
+class TestAuditAndContracts(WorkspaceTestCase):
+    def test_audit_detects_broken_links_at_imports_and_ref_defs(self) -> None:
+        self.init_clean(self.ws, "--lang", "en")
+        ctx = read_utf8(self.ws / "CONTEXT.md")
+        write_utf8(self.ws / "CONTEXT.md", ctx + "\n[bad](missing.md)\n@missing-at.md\n[ref]: missing-ref.md\n")
+        res = run_cli("audit", "--dir", str(self.ws))
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("missing.md", res.stdout)
+        self.assertIn("missing-at.md", res.stdout)
+        self.assertIn("missing-ref.md", res.stdout)
+
+    def test_audit_detects_broken_symlink_context(self) -> None:
+        self.init_clean(self.ws, "--lang", "en")
+        (self.ws / "CONTEXT.md").unlink()
+        self.make_symlink(self.ws / "CONTEXT.md", self.ws / "dangling-target.md")
+        res_sym = run_cli("audit", "--dir", str(self.ws))
+        self.assertEqual(res_sym.returncode, 1)
+        self.assertIn("broken symlink", res_sym.stdout)
+
+    def test_audit_blocks_escapes_null_byte_backslash_drive_and_allows_escaped_parens(self) -> None:
+        self.init_clean(self.ws, "--lang", "en")
+        write_utf8(self.ws / "materials" / "file(1).md", "# OK\n")
+        ctx_ok = read_utf8(self.ws / "CONTEXT.md") + "\nSee [ok](materials/file\\(1\\).md).\n"
+        write_utf8(self.ws / "CONTEXT.md", ctx_ok)
+        aud = run_cli("audit", "--dir", str(self.ws), "--strict")
+        self.assertEqual(aud.returncode, 0, aud.stdout + aud.stderr)
+
+        for bad_line in (
+            "[escape](../outside.md)",
+            "@/etc/passwd",
+            "[null](materials/a%00b.md)",
+            "[win](materials\\a.md)",
+            "[drive](C:/foo.md)",
+        ):
+            with self.subTest(bad=bad_line):
+                write_utf8(self.ws / "CONTEXT.md", ctx_ok + "\n" + bad_line + "\n")
+                res = run_cli("audit", "--dir", str(self.ws))
+                self.assertEqual(res.returncode, 1, bad_line)
+
+    def test_audit_commonmark_lexer_ignores_code_and_comments_without_swallowing(self) -> None:
+        self.init_clean(self.ws, "--lang", "en")
+        base = read_utf8(self.ws / "CONTEXT.md")
+        safe_code = (
+            base
+            + "\n```markdown\n[ignored1](nope1.md)\n```\n"
+            + "\n~~~md\n[ignored2](nope2.md)\n~~~\n"
+            + "\nInline `[ignored3](nope3.md)` and `<!--` stay safe.\n"
+            + "\n<!--\n[ignored4](nope4.md)\n```\n-->\n"
+        )
+        write_utf8(self.ws / "CONTEXT.md", safe_code)
+        res_ok = run_cli("audit", "--dir", str(self.ws), "--strict")
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+        write_utf8(self.ws / "CONTEXT.md", safe_code + "\nAfter safe spans: [real-broken](real-missing.md)\n")
+        res_fail = run_cli("audit", "--dir", str(self.ws))
+        self.assertEqual(res_fail.returncode, 1)
+        self.assertIn("real-missing.md", res_fail.stdout)
+
+    def test_audit_status_consistency_checks(self) -> None:
+        self.init_clean(self.ws, "--preset", "research", "--lang", "en")
+        st_path = self.ws / "STATUS.md"
+        orig = read_utf8(st_path)
+
+        write_utf8(st_path, orig.replace("`01-scope`", "`99-ghost`", 1))
+        self.assertEqual(run_cli("audit", "--dir", str(self.ws)).returncode, 1)
+
+        write_utf8(
+            st_path,
+            orig.replace(
+                "[stages/01-scope/CONTEXT.md](stages/01-scope/CONTEXT.md)",
+                "[stages/02-sources/CONTEXT.md](stages/02-sources/CONTEXT.md)",
+            ),
+        )
+        self.assertEqual(run_cli("audit", "--dir", str(self.ws)).returncode, 1)
+
+        write_utf8(st_path, orig.replace("`in-progress`", "`completed`"))
+        res_comp = run_cli("audit", "--dir", str(self.ws), "--strict")
+        self.assertEqual(res_comp.returncode, 1)
+        self.assertIn("Working status 'completed'", res_comp.stderr)
+
+        write_utf8(st_path, orig.replace(sw.STAGE_PROGRESS_END_MARKER, ""))
+        self.assertEqual(run_cli("audit", "--dir", str(self.ws)).returncode, 1)
+
+    def test_audit_status_anti_ghost_progress_enforcement(self) -> None:
+        self.init_clean(self.ws, "--preset", "research", "--lang", "en")
+        st_path = self.ws / "STATUS.md"
+        orig = read_utf8(st_path)
+
+        write_utf8(st_path, orig.replace("- [ ] `01-scope`", "- [x] `01-scope`"))
+        res_empty_out = run_cli("audit", "--dir", str(self.ws))
+        self.assertEqual(res_empty_out.returncode, 1)
+        self.assertIn("ghost progress", res_empty_out.stdout)
+
+        write_utf8(st_path, orig + "\n- [x] `99-nope`\n")
+        self.assertEqual(run_cli("audit", "--dir", str(self.ws)).returncode, 1)
+
+        write_utf8(st_path, orig.replace("- [ ] `01-scope`", "- [x] `01-scope`"))
+        write_utf8(self.ws / "stages" / "01-scope" / "outputs" / "scope.md", "# Done\n")
+        res_pass = run_cli("audit", "--dir", str(self.ws), "--strict")
+        self.assertEqual(res_pass.returncode, 0, res_pass.stdout + res_pass.stderr)
+
+    def test_audit_status_ignores_comments_but_keeps_backticks_across_unclosed(self) -> None:
+        self.init_clean(self.ws, "--preset", "general", "--lang", "en")
+        st_path = self.ws / "STATUS.md"
+        orig = read_utf8(st_path)
+        write_utf8(
+            st_path,
+            f"<!-- - Active stage: `99-fake` -->\nStray `unclosed note\n\n{orig}",
+        )
+        res = run_cli("audit", "--dir", str(self.ws), "--strict")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_audit_stage_contract_requires_four_distinct_headings(self) -> None:
+        self.init_clean(self.ws, "--preset", "general", "--lang", "en")
+        s1 = self.ws / "stages" / "01-intake" / "CONTEXT.md"
+
+        write_utf8(
+            s1,
+            "# Stage 01\n\n## Inputs / Outputs / Quality Gate / Handoff\n\n- combined\n",
+        )
+        res = run_cli("audit", "--dir", str(self.ws))
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("separate '##' headings", res.stdout)
+
+        s1.unlink()
+        self.assertEqual(run_cli("audit", "--dir", str(self.ws)).returncode, 1)
+
+    def test_audit_inspects_workspace_meta_and_stage_outputs_md(self) -> None:
+        self.init_clean(self.ws, "--preset", "general", "--lang", "en")
+        write_utf8(self.ws / "_workspace" / "notes.md", "[broken-meta](no-such-file.md)\n")
+        res_meta = run_cli("audit", "--dir", str(self.ws))
+        self.assertEqual(res_meta.returncode, 1)
+        self.assertIn("no-such-file.md", res_meta.stdout)
+
+        (self.ws / "_workspace" / "notes.md").unlink()
+        write_utf8(self.ws / "stages" / "01-intake" / "outputs" / "draft.md", "[broken-out](missing.md)\n")
+        res_out = run_cli("audit", "--dir", str(self.ws))
+        self.assertEqual(res_out.returncode, 1)
+        self.assertIn("missing.md", res_out.stdout)
+
+    def test_audit_corrupted_stages_markers_and_orphan_stage_warning(self) -> None:
+        self.init_clean(self.ws, "--preset", "general", "--lang", "en")
+        write_utf8(
+            self.ws / "CONTEXT.md",
+            read_utf8(self.ws / "CONTEXT.md").replace(sw.STAGES_END_MARKER, ""),
+        )
+        res_corrupt = run_cli("audit", "--dir", str(self.ws))
+        self.assertEqual(res_corrupt.returncode, 1)
+        self.assertIn("STAGES START", res_corrupt.stdout)
+
+        self.init_clean(self.ws, "--preset", "general", "--lang", "en", "--force")
+        orphan = self.ws / "stages" / "99-orphan"
+        orphan.mkdir()
+        write_utf8(orphan / "CONTEXT.md", read_utf8(self.ws / "stages" / "01-intake" / "CONTEXT.md"))
+        res_strict = run_cli("audit", "--dir", str(self.ws), "--strict")
+        self.assertEqual(res_strict.returncode, 1)
+        self.assertIn("99-orphan", res_strict.stderr)
+
+    def test_audit_bilingual_l0_detection_with_lone_foreign_noun(self) -> None:
+        self.init_clean(self.ws, "--lang", "en", "--name", "测试项目", "--goal", "Evaluate tools")
+        self.assertEqual(
+            run_cli("link", "--dir", str(self.ws), "--tools", "claude,agents", "--strict").returncode,
+            0,
+        )
+        self.assertIn("Workspace Navigation", read_utf8(self.ws / "AGENTS.md"))
+        aud = run_cli("audit", "--dir", str(self.ws), "--strict")
+        self.assertEqual(aud.returncode, 0, aud.stdout + aud.stderr)
+
+    def test_audit_detects_pointer_drift_and_mdc_always_apply_false(self) -> None:
+        self.init_clean(self.ws, "--lang", "en")
+        self.assertEqual(run_cli("link", "--dir", str(self.ws), "--tools", "agents,cursor", "--strict").returncode, 0)
+
+        agents_file = self.ws / "AGENTS.md"
+        orig_agents = read_utf8(agents_file)
+        write_utf8(agents_file, orig_agents.replace("[STATUS.md](STATUS.md)", "[CONTEXT.md](CONTEXT.md)"))
+        res_drift = run_cli("audit", "--dir", str(self.ws))
+        self.assertEqual(res_drift.returncode, 1)
+        self.assertIn("out of sync", res_drift.stdout)
+
+        write_utf8(agents_file, orig_agents)
+        mdc_file = self.ws / ".cursor" / "rules" / "workspace-context.mdc"
+        write_utf8(mdc_file, read_utf8(mdc_file).replace("alwaysApply: true", "alwaysApply: false"))
+        res_mdc = run_cli("audit", "--dir", str(self.ws))
+        self.assertEqual(res_mdc.returncode, 1)
+        self.assertIn("alwaysApply: true", res_mdc.stdout)
+
+    def test_audit_tools_flag_checks_specific_files_and_unmanaged_warnings(self) -> None:
+        self.init_clean(self.ws, "--preset", "knowledge", "--lang", "en")
+        write_utf8(self.ws / "AGENTS.md", "# manual only\n")
+        res = run_cli("audit", "--dir", str(self.ws), "--tools", "agents,claude", "--strict")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("no managed workspace pointer block", res.stderr)
+        self.assertIn("does not exist", res.stderr)
+
+        self.assertEqual(run_cli("audit", "--dir", str(self.ws), "--tools", "bogus").returncode, 1)
+        self.assertEqual(run_cli("audit", "--dir", str(self.ws), "--tools", "  ").returncode, 1)
+
+    def test_audit_exact_pass_counts_budgets_and_negative_args(self) -> None:
+        self.init_clean(self.ws, "--preset", "research", "--lang", "en")
+        self.assertEqual(run_cli("link", "--dir", str(self.ws), "--tools", "agents,claude", "--strict").returncode, 0)
+        write_utf8(self.ws / "stages" / "01-scope" / "outputs" / "a.md", "# Output\n")
+
+        res = run_cli("audit", "--dir", str(self.ws), "--strict")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("Audited 9 workspace file(s) and 2 tool pointer file(s)", res.stdout)
+
+        self.assertEqual(
+            run_cli("audit", "--dir", str(self.ws), "--strict", "--max-l0-lines", "5").returncode, 1
+        )
+        self.assertEqual(
+            run_cli("audit", "--dir", str(self.ws), "--strict", "--max-stage-lines", "5").returncode, 1
+        )
+        self.assertEqual(
+            run_cli("audit", "--dir", str(self.ws), "--strict", "--max-tokens", "10").returncode, 1
+        )
+        self.assertEqual(run_cli("audit", "--dir", str(self.ws), "--max-tokens", "-1").returncode, 2)
+
+    def test_audit_missing_dir_and_empty_workspace_warnings(self) -> None:
+        self.assertEqual(run_cli("audit", "--dir", str(self.ws / "nonexistent")).returncode, 2)
+        res_empty = run_cli("audit", "--dir", str(self.ws))
+        self.assertEqual(res_empty.returncode, 1)
+        self.assertIn("CONTEXT.md not found", res_empty.stdout)
+
+
+class TestSecurityIOAndPlatform(WorkspaceTestCase):
+    def test_resolve_within_blocks_null_byte_windows_drive_and_traversal(self) -> None:
+        for bad in ("a\x00b", "C:foo", "D:/bar.md", "\\rooted\\path", "../escape.md"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(sw.WorkspaceIOError):
+                    sw.resolve_within(self.ws, bad, "--test")
+
+    def test_resolve_within_blocks_symlink_escape_and_loop(self) -> None:
+        outside = Path(tempfile.mkdtemp()).resolve()
+        try:
+            write_utf8(outside / "secret.txt", "secret\n")
+            self.make_symlink(self.ws / "escape.md", outside / "secret.txt")
+            with self.assertRaises(sw.WorkspaceIOError):
+                sw.resolve_within(self.ws, "escape.md", "--test")
+
+            a = self.ws / "loop_a"
+            b = self.ws / "loop_b"
+            self.make_symlink(a, b)
+            self.make_symlink(b, a)
+            with self.assertRaises(sw.WorkspaceIOError):
+                sw.resolve_within(self.ws, "loop_a", "--test")
+        finally:
+            shutil.rmtree(outside, ignore_errors=True)
+
+    def test_non_utf8_file_exits_2_cleanly(self) -> None:
+        self.init_clean(self.ws)
+        (self.ws / "CONTEXT.md").write_bytes(b"\xff\xfe\x00bad")
+        res = run_cli("audit", "--dir", str(self.ws))
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("[ERROR]", res.stderr)
+
+    def test_permission_error_chmod_000_exits_2_cleanly(self) -> None:
+        if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            self.skipTest("chmod 000 permission test requires non-root POSIX environment")
+        self.init_clean(self.ws)
+        ctx = self.ws / "CONTEXT.md"
+        os.chmod(ctx, 0)
+        try:
+            res = run_cli("audit", "--dir", str(self.ws))
+            self.assertEqual(res.returncode, 2)
+            self.assertIn("[ERROR]", res.stderr)
+        finally:
+            os.chmod(ctx, stat.S_IRUSR | stat.S_IWUSR)
+
+        locked_dir = self.ws / "locked"
+        locked_dir.mkdir()
+        os.chmod(locked_dir, 0)
+        try:
+            res_inv = run_cli("inventory", "--dir", str(locked_dir))
+            self.assertEqual(res_inv.returncode, 2)
+            self.assertIn("[ERROR]", res_inv.stderr)
+        finally:
+            os.chmod(locked_dir, stat.S_IRWXU)
+
+    def test_write_text_normalises_crlf_and_strips_bom(self) -> None:
+        out = self.ws / "crlf.md"
+        sw.write_text(out, "a\r\nb\rc\r\n")
+        raw = out.read_bytes()
+        self.assertEqual(raw, b"a\nb\nc\n")
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+
+    def test_unknown_cli_subcommand_exits_2(self) -> None:
+        res = run_cli("bogus-cmd")
+        self.assertEqual(res.returncode, 2)
+
+    def test_missing_dir_returns_exit_2_across_inventory_link_and_unlink(self) -> None:
+        missing = str(self.ws / "no_such_dir")
+        self.assertEqual(run_cli("inventory", "--dir", missing).returncode, 2)
+        self.assertEqual(run_cli("link", "--dir", missing, "--tools", "agents").returncode, 2)
+        self.assertEqual(run_cli("unlink", "--dir", missing, "--tools", "agents").returncode, 2)
+
+
+class TestDocsAndRepoContracts(unittest.TestCase):
+    def test_pyproject_version_matches_skill_md_and_pytest_list(self) -> None:
+        pyproject_text = read_utf8(SKILL_ROOT / "pyproject.toml")
+        m_py = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject_text)
+        self.assertIsNotNone(m_py)
+        self.assertRegex(pyproject_text, r'(?m)^python_files\s*=\s*\["test_\*\.py"\]')
+
+        skill_text = read_utf8(SKILL_ROOT / "SKILL.md")
+        m_sk = re.search(r'(?m)^\s*version:\s*"?([0-9]+\.[0-9]+\.[0-9]+)"?\s*$', skill_text)
+        self.assertIsNotNone(m_sk)
+        self.assertEqual(m_py.group(1), m_sk.group(1))
+        self.assertEqual(m_py.group(1), "0.2.0")
+
+    def test_skill_md_documents_cli_flags_exit_codes_and_no_hardcoded_install_prefix(self) -> None:
+        skill_text = read_utf8(SKILL_ROOT / "SKILL.md")
+        self.assertNotIn("skills/workspace-architect/scripts/", skill_text)
+        self.assertIn("scripts/scaffold_workspace.py", skill_text)
+        self.assertTrue((SKILL_ROOT / "scripts" / "scaffold_workspace.py").is_file())
+        for token in (
+            "--deliverable",
+            "--audience",
+            "--json",
+            "--active-only",
+            "--fail-if-empty",
+            "--max-l0-lines",
+            "--max-stage-lines",
+            "--max-tokens",
+            "--lang",
+            "--force",
+            "`0`",
+            "`1`",
+            "`2`",
+        ):
+            self.assertIn(token, skill_text, f"SKILL.md missing {token}")
+
+    def test_all_repo_files_utf8_no_bom_lf_no_emojis(self) -> None:
+        emoji_re = re.compile(
+            "[\U0001f300-\U0001faff\U00002600-\U000027bf\U0001f000-\U0001f02f]"
+        )
+        for path in SKILL_ROOT.rglob("*"):
+            if ".git" in path.parts or "__pycache__" in path.parts or ".pytest_cache" in path.parts:
+                continue
+            if not path.is_file():
+                continue
+            raw = path.read_bytes()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"BOM found: {path}")
+            self.assertNotIn(b"\r", raw, f"CR found: {path}")
+            text = raw.decode("utf-8")
+            self.assertIsNone(emoji_re.search(text), f"Emoji found in {path}")
+
+    def test_python_3_9_ast_compatibility(self) -> None:
+        for py_file in (SCRIPT_PATH, Path(__file__).resolve()):
+            ast.parse(read_utf8(py_file), filename=str(py_file), feature_version=(3, 9))
+
+    def test_readme_toc_anchors_resolve_to_actual_headings(self) -> None:
+        for name, toc_heading in (("README.md", "## 目录"), ("README.en.md", "## Table of Contents")):
+            with self.subTest(doc=name):
+                text = read_utf8(SKILL_ROOT / name)
+                headings = re.findall(r"(?m)^#{1,6}[ \t]+(.+?)[ \t]*$", text)
+                anchors = {_github_anchor_slug(h) for h in headings}
+                toc_start = text.index(toc_heading)
+                toc_end = text.index("\n---", toc_start)
+                toc_block = text[toc_start:toc_end]
+                links = re.findall(r"\[[^\]]+\]\(#([^)]+)\)", toc_block)
+                self.assertGreater(len(links), 5)
+                for link in links:
+                    self.assertIn(link, anchors, f"{name}: broken TOC anchor #{link}")
+
+    def test_readme_topology_trees_match_actual_references_and_templates(self) -> None:
+        expected_refs = {p.name for p in (SKILL_ROOT / "references").glob("*.md")}
+        expected_tpls = {p.name for p in (SKILL_ROOT / "assets" / "templates").glob("*.md")}
+        for name in ("README.md", "README.en.md"):
+            with self.subTest(doc=name):
+                text = read_utf8(SKILL_ROOT / name)
+                for m in expected_refs | expected_tpls:
+                    self.assertIn(m, text, f"{name} topology missing {m}")
+                m_tree = re.search(r"workspace-architect/\n(.*?)\n```", text, flags=re.DOTALL)
+                self.assertIsNotNone(m_tree)
+                tree = m_tree.group(1)
+                listed_md = set(re.findall(r"([A-Za-z0-9_.-]+\.md)", tree))
+                self.assertTrue(expected_refs.issubset(listed_md))
+                self.assertTrue(expected_tpls.issubset(listed_md))
+
+    def test_documented_tools_flags_stay_narrow(self) -> None:
+        files = [
+            SKILL_ROOT / "SKILL.md",
+            SKILL_ROOT / "README.md",
+            SKILL_ROOT / "README.en.md",
+            *(SKILL_ROOT / "references").glob("*.md"),
+        ]
+        for path in files:
+            text = read_utf8(path)
+            for match in re.finditer(r'--tools[=\s]+(?:"([^"]+)"|\'([^\']+)\'|([^\s`\)]+))', text):
+                val = match.group(1) or match.group(2) or match.group(3)
+                keys = [k.strip() for k in val.split(",") if k.strip()]
+                self.assertLessEqual(
+                    len(keys),
+                    3,
+                    f"{path.name}: --tools example '{val}' exceeds 3 narrow tools",
+                )
+
+    def test_market_research_example_passes_strict_audit(self) -> None:
+        example_dir = SKILL_ROOT / "examples" / "market-research"
+        self.assertTrue(example_dir.is_dir())
+        res = run_cli("audit", "--dir", str(example_dir), "--strict")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
 
 if __name__ == "__main__":
