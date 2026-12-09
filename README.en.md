@@ -95,17 +95,27 @@ You can override presets via `--stages "01-collect,02-draft"` (letters, digits, 
 
 ## Supported AI Tool Pointers
 
-Confirmed tool files hold only marker-isolated pointers (`<!-- WORKSPACE CONTEXT START/END -->`) while keeping workspace truth in `CONTEXT.md` and `STATUS.md`:
+Fully aligned with sister skill `project-architect`, supporting 15 major international and Chinese AI assistants plus 7 official standard aliases. Confirmed tool files hold only marker-isolated pointers (`<!-- WORKSPACE CONTEXT START/END -->`) while keeping workspace truth in `CONTEXT.md` and `STATUS.md`:
 
 | Tool Key (`--tools`) | Target File | Pointer Payload |
 |---|---|---|
-| `agents` | `AGENTS.md` | Marker-wrapped relative links to `CONTEXT.md` and `STATUS.md` |
+| `agents` | `AGENTS.md` | Marker-wrapped relative links to `CONTEXT.md` and `STATUS.md` (aliases: `kimi`, `doubao`, `doubao-work`, `qwen-go`, `qwengo`, `qwenwork`) |
 | `claude` | `CLAUDE.md` | Marker-wrapped relative `@CONTEXT.md` import |
+| `copilot` | `.github/copilot-instructions.md` | Marker-wrapped relative links |
 | `gemini` | `GEMINI.md` | Marker-wrapped relative `@./CONTEXT.md` import |
 | `cursor` | `.cursor/rules/workspace-context.mdc` | Auto-managed YAML frontmatter (`alwaysApply: true`) + relative links |
-| `copilot` | `.github/copilot-instructions.md` | Marker-wrapped relative links |
+| `windsurf` | `.windsurf/rules/workspace-context.md` | Marker-wrapped relative links (Cascade rules directory) |
+| `trae` | `.trae/rules/workspace_context.md` | Marker-wrapped relative links (ByteDance Trae rules directory) |
+| `cline` | `.clinerules` | Marker-wrapped relative links (Cline / Roo Code) |
+| `continue` | `.continue/prompts/workspace-context.md` | Marker-wrapped relative links (Continue prompts directory) |
+| `codebuddy` | `CODEBUDDY.md` | Marker-wrapped relative links (Tencent CodeBuddy / WorkBuddy shared instructions; alias: `workbuddy`) |
+| `qoder` | `.qoder/rules/workspace-context.md` | Auto-managed YAML frontmatter (`trigger: always_on`) + relative links (Alibaba Qoder) |
+| `qwen` | `QWEN.md` | Marker-wrapped relative links (Alibaba Qwen Code CLI) |
+| `lingma` | `.lingma/rules/workspace-context.md` | Marker-wrapped relative links (Alibaba Tongyi Lingma) |
+| `comate` | `.comate/rules/workspace-context.mdr` | Marker-wrapped relative links (Baidu Comate / Zulu `.mdr` rule file) |
+| `iflow` | `IFLOW.md` | Marker-wrapped relative links (Alibaba iFlow CLI) |
 
-> **Consent Gate & Symmetry**: `--tools` has no default value (omitting it exits with code `2`). Use `--tools auto` or `--tools current` only after reviewing `detect` output with the user: `--tools current` expands strictly to active runtime agents and is 100% symmetric between `link` and `unlink`, while `--tools auto` includes `AGENTS.md` only when `AGENTS.md` already exists on disk.
+> **Consent Gate, Auto-Detection & Symmetry**: `--tools` has no default value (omitting it exits with code `2`). `detect` aligns 1:1 with `project-architect` across explicit overrides (`ACTIVE_AGENT` / `CURRENT_AGENT` / `AGENT_TOOL`), runtime environment variables, terminal/askpass IDE markers, anchored ancestor process names, and on-disk signatures. Friendly aliases (`workbuddy`, `doubao`, `doubao-work`, `qwen-go`, `qwengo`, `qwenwork`, `kimi`) normalize to their official target file without inventing non-standard files. Use `--tools auto` or `--tools current` only after reviewing `detect` output with the user: `--tools current` expands strictly to active runtime agents and is 100% symmetric between `link` and `unlink`, while `--tools auto` includes `AGENTS.md` only when `AGENTS.md` already exists on disk.
 
 ---
 
@@ -293,6 +303,7 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md). All changes must keep zero runtime dep
 
 | Version | Release Date | Description |
 |---|---|---|
+| **v0.3.0** | 2026-12-09 | Aligns auto-detection and supported tool ecosystem 1:1 with sister skill `project-architect` (15 canonical international and Chinese AI tools + 7 official standard aliases): adds Windsurf, Trae, Cline, Continue, Tencent CodeBuddy / WorkBuddy (`CODEBUDDY.md`), Alibaba Qoder (`.qoder/rules/workspace-context.md` with automatic `trigger: always_on` YAML frontmatter injection and audit validation), Qwen Code CLI (`QWEN.md`), Tongyi Lingma (`.lingma/rules/workspace-context.md`), Baidu Comate / Zulu (`.comate/rules/workspace-context.mdr`), and iFlow CLI (`IFLOW.md`); adds `workbuddy`, `doubao`, `doubao-work`, `qwen-go`, `qwengo`, `qwenwork`, and `kimi` friendly aliases plus `ACTIVE_AGENT` / `CURRENT_AGENT` / `AGENT_TOOL` explicit overrides, terminal/askpass markers, and anchored ancestor-process detection while keeping `--tools current` 100% symmetric. Test suite: 79 -> 86 cases. |
 | **v0.2.0** | 2026-12-09 | Major hardening & parity release: strengthened `resolve_within` (blocks null bytes, Windows drive paths, symlink loops) and mapped `PermissionError`/I/O failures cleanly to exit `2`; upgraded CommonMark-aware link/comment lexer, `STATUS.md` active-stage & anti-ghost-progress `[x]` auditing, 4-distinct-heading stage enforcement, and L1 `_workspace/*.md` auditing; added lossless marker recovery, symlink-safe `unlink`, 100% symmetric `--tools current` handling, `.mdc` `alwaysApply: true` enforcement, tailored domain stage playbooks wired with `[PREV_OUTPUTS_LINK]`, expanded topology guides, and 75+ unit tests. |
 | **v0.1.0** | 2026-12-09 | Initial release. Introduces L0-L3 progressive-context scaffolding for non-engineering workflows, 5 built-in presets, `inventory` engineering-redirect guardrail, dynamic `add-stage`, consent-gated `link`/`unlink` pointers, read-only `audit` (broken links, stage contracts, unresolved placeholders, size budgets), and cross-platform unit tests. |
 

@@ -34,8 +34,33 @@ _SENSITIVE_ENV_PREFIXES = (
     "GITHUB_COPILOT",
     "VSCODE",
     "ANTIGRAVITY",
+    "WINDSURF",
+    "TRAE",
+    "CLINE",
+    "ROO_CODE",
+    "CONTINUE",
+    "CODEBUDDY",
+    "WORKBUDDY",
+    "QODER",
+    "QWEN",
+    "LINGMA",
+    "COMATE",
+    "BAIDU_COMATE",
+    "IFLOW",
+    "KIMI",
+    "DOUBAO",
+    "OPENAI_CODEX",
+    "ANTHROPIC_CLAUDE",
+    "GOOGLE_GEMINI",
 )
-_SENSITIVE_ENV_EXACT = {"TERM_PROGRAM", "AGENT_MODE"}
+_SENSITIVE_ENV_EXACT = {
+    "TERM_PROGRAM",
+    "TERMINAL_EMULATOR",
+    "AGENT_MODE",
+    "ACTIVE_AGENT",
+    "CURRENT_AGENT",
+    "AGENT_TOOL",
+}
 
 
 def clean_env(**overrides: str) -> dict[str, str]:
@@ -1027,7 +1052,7 @@ class TestDocsAndRepoContracts(unittest.TestCase):
         m_sk = re.search(r'(?m)^\s*version:\s*"?([0-9]+\.[0-9]+\.[0-9]+)"?\s*$', skill_text)
         self.assertIsNotNone(m_sk)
         self.assertEqual(m_py.group(1), m_sk.group(1))
-        self.assertEqual(m_py.group(1), "0.2.0")
+        self.assertEqual(m_py.group(1), "0.3.0")
 
     def test_skill_md_documents_cli_flags_exit_codes_and_no_hardcoded_install_prefix(self) -> None:
         skill_text = read_utf8(SKILL_ROOT / "SKILL.md")
@@ -1124,5 +1149,338 @@ class TestDocsAndRepoContracts(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
 
+class TestAlignedAutoDetectAndDomesticAgents(WorkspaceTestCase):
+    """Coverage for project-architect auto-detect alignment, 15 tools, domestic agents, aliases, and Qoder frontmatter."""
+
+    def test_registry_integrity_all_15_targets_and_aliases(self) -> None:
+        expected_targets = {
+            "agents",
+            "claude",
+            "copilot",
+            "gemini",
+            "cursor",
+            "windsurf",
+            "trae",
+            "cline",
+            "continue",
+            "codebuddy",
+            "qoder",
+            "qwen",
+            "lingma",
+            "comate",
+            "iflow",
+        }
+        self.assertEqual(set(sw.TOOL_TARGET_MAP.keys()), expected_targets)
+        self.assertEqual(set(sw.TOOL_SIGNATURES.keys()), expected_targets)
+        self.assertEqual(set(sw.ACTIVE_AGENT_INDICATORS.keys()), expected_targets)
+        for key in sw.ACTIVE_AGENT_PROCESS_PATTERNS:
+            self.assertIn(key, sw.TOOL_TARGET_MAP)
+        for target in sw.IDE_TERMINAL_TARGET_MAP.values():
+            self.assertIn(target, sw.TOOL_TARGET_MAP)
+        for alias, canonical in sw.TOOL_ALIASES.items():
+            self.assertIn(canonical, sw.TOOL_TARGET_MAP)
+            self.assertNotIn(alias, sw.TOOL_TARGET_MAP)
+
+    def test_explicit_override_env_vars_short_circuit_none_and_aliases(self) -> None:
+        for var in ("ACTIVE_AGENT", "CURRENT_AGENT", "AGENT_TOOL"):
+            with self.subTest(var=var):
+                found = sw.detect_active_agents({var: "trae", "CLAUDE_CODE": "1", "CURSOR_AGENT": "1"})
+                self.assertEqual(len(found), 1)
+                self.assertEqual(found[0][0], "trae")
+                self.assertIn(var, found[0][1])
+
+        self.assertEqual(
+            sw.detect_active_agents({"ACTIVE_AGENT": "none", "CLAUDE_CODE": "1"}),
+            [],
+        )
+        self.assertEqual(
+            sw.detect_active_agent({"ACTIVE_AGENT": "none", "CLAUDE_CODE": "1"})[0],
+            None,
+        )
+
+        for alias, expected in (
+            ("workbuddy", "codebuddy"),
+            ("doubao", "agents"),
+            ("doubao-work", "agents"),
+            ("qwen-go", "agents"),
+            ("qwengo", "agents"),
+            ("qwenwork", "agents"),
+            ("kimi", "agents"),
+        ):
+            with self.subTest(alias=alias):
+                primary, reason = sw.detect_active_agent({"ACTIVE_AGENT": alias})
+                self.assertEqual(primary, expected)
+                self.assertIn(alias, reason)
+
+    def test_env_terminal_askpass_and_anchored_process_detection(self) -> None:
+        env_cases = (
+            ({"WINDSURF_AGENT": "1"}, "windsurf"),
+            ({"TRAE_AGENT": "1"}, "trae"),
+            ({"CLINE_AGENT": "1"}, "cline"),
+            ({"ROO_CODE_AGENT": "1"}, "cline"),
+            ({"CONTINUE_AGENT": "1"}, "continue"),
+            ({"GITHUB_COPILOT": "1"}, "copilot"),
+            ({"CODEBUDDY_AGENT": "1"}, "codebuddy"),
+            ({"WORKBUDDY_AGENT": "1"}, "codebuddy"),
+            ({"QODER_AGENT": "1"}, "qoder"),
+            ({"QWEN_CODE": "1"}, "qwen"),
+            ({"LINGMA_AGENT": "1"}, "lingma"),
+            ({"COMATE_AGENT": "1"}, "comate"),
+            ({"BAIDU_COMATE": "1"}, "comate"),
+            ({"IFLOW_CLI": "1"}, "iflow"),
+            ({"KIMI_CODE": "1"}, "agents"),
+            ({"DOUBAO_WORK": "1"}, "agents"),
+            ({"QWEN_GO": "1"}, "agents"),
+            ({"QWENWORK_AGENT": "1"}, "agents"),
+        )
+        for env_map, expected in env_cases:
+            with self.subTest(env=env_map):
+                found = [a for a, _ in sw.detect_active_agents(env_map)]
+                self.assertEqual(found, [expected])
+
+        # Falsy 'none' must also be ignored
+        self.assertEqual(sw.detect_active_agents({"CLAUDE_CODE": "none", "QODER_AGENT": "NONE"}), [])
+
+        # Terminal emulator & askpass across all 8 IDE entries
+        for term, expected in (
+            ("cursor", "cursor"),
+            ("windsurf", "windsurf"),
+            ("trae", "trae"),
+            ("qoder", "qoder"),
+            ("codebuddy", "codebuddy"),
+            ("workbuddy", "codebuddy"),
+            ("lingma", "lingma"),
+            ("comate", "comate"),
+        ):
+            with self.subTest(ide=term):
+                self.assertEqual(
+                    [a for a, _ in sw.detect_active_agents({"TERMINAL_EMULATOR": term})],
+                    [expected],
+                )
+                self.assertEqual(
+                    [
+                        a
+                        for a, _ in sw.detect_active_agents(
+                            {"VSCODE_GIT_ASKPASS_MAIN": f"/Applications/{term}.app/Contents/askpass.sh"}
+                        )
+                    ],
+                    [expected],
+                )
+
+        # Anchored process patterns (including qwen vs qwen-go and rejecting false substrings)
+        proc_cases = (
+            ("windsurf-helper", ["windsurf"]),
+            ("trae", ["trae"]),
+            ("cline-cli", ["cline"]),
+            ("workbuddy-cli", ["codebuddy"]),
+            ("codebuddy", ["codebuddy"]),
+            ("qoder", ["qoder"]),
+            ("qwen-code", ["qwen"]),
+            ("qwen", ["qwen"]),
+            ("qwen-go", ["agents"]),
+            ("qwengo", ["agents"]),
+            ("qwenwork", ["agents"]),
+            ("lingma-helper", ["lingma"]),
+            ("comate", ["comate"]),
+            ("iflow", ["iflow"]),
+            ("kimi-cli", ["agents"]),
+            ("doubao-work", ["agents"]),
+            ("mycursor_helper", []),
+            ("traeger", []),
+        )
+        for proc_name, expected in proc_cases:
+            with self.subTest(proc=proc_name):
+                found = [a for a, _ in sw.detect_active_agents({}, proc_names=["bash", proc_name])]
+                self.assertEqual(found, expected)
+
+    def test_on_disk_signatures_for_all_new_international_and_domestic_tools(self) -> None:
+        dir_cases = (
+            (".windsurf", "windsurf"),
+            (".trae", "trae"),
+            (".cline", "cline"),
+            (".continue", "continue"),
+            (".codebuddy", "codebuddy"),
+            (".workbuddy", "codebuddy"),
+            (".qoder", "qoder"),
+            (".qwen", "qwen"),
+            (".lingma", "lingma"),
+            (".comate", "comate"),
+            (".iflow", "iflow"),
+            (".kimi-code", "agents"),
+            (".doubao", "agents"),
+            (".qwenwork", "agents"),
+        )
+        for marker, expected in dir_cases:
+            with self.subTest(marker=marker):
+                d = self.ws / f"sig_{marker.strip('.')}"
+                (d / marker).mkdir(parents=True)
+                sigs = sw.detect_tool_signatures(d)
+                self.assertIn(expected, sigs)
+
+        file_cases = (
+            (".clinerules", "cline"),
+            ("CODEBUDDY.md", "codebuddy"),
+            ("QWEN.md", "qwen"),
+            ("IFLOW.md", "iflow"),
+        )
+        for fname, expected in file_cases:
+            with self.subTest(file=fname):
+                d = self.ws / f"fsig_{fname.replace('.', '_')}"
+                d.mkdir()
+                write_utf8(d / fname, "# local\n")
+                self.assertIn(expected, sw.detect_tool_signatures(d))
+
+    def test_all_10_new_tools_link_audit_unlink_round_trip(self) -> None:
+        new_tools = (
+            "windsurf",
+            "trae",
+            "cline",
+            "continue",
+            "codebuddy",
+            "qoder",
+            "qwen",
+            "lingma",
+            "comate",
+            "iflow",
+        )
+        res_init = run_cli(
+            "init",
+            "--dir",
+            str(self.ws),
+            "--name",
+            "cn-workspace",
+            "--goal",
+            "多工具指针挂载测试",
+            "--deliverable",
+            "调研报告",
+            "--audience",
+            "产品团队",
+        )
+        self.assertEqual(res_init.returncode, 0, res_init.stderr)
+
+        res_link = run_cli("link", "--dir", str(self.ws), "--tools", ",".join(new_tools), "--strict")
+        self.assertEqual(res_link.returncode, 0, res_link.stdout + res_link.stderr)
+
+        for key in new_tools:
+            dest = self.ws / sw.TOOL_TARGET_MAP[key]
+            self.assertTrue(dest.is_file(), f"missing linked file for {key}: {dest}")
+            text = read_utf8(dest)
+            self.assertIn(sw.WORKSPACE_START_MARKER, text)
+            self.assertIn(sw.WORKSPACE_END_MARKER, text)
+
+        # Nested files compute relative ../../CONTEXT.md cleanly
+        self.assertIn("[CONTEXT.md](../../CONTEXT.md)", read_utf8(self.ws / ".qoder/rules/workspace-context.md"))
+        self.assertIn("[CONTEXT.md](../../CONTEXT.md)", read_utf8(self.ws / ".comate/rules/workspace-context.mdr"))
+        self.assertIn("[CONTEXT.md](CONTEXT.md)", read_utf8(self.ws / "CODEBUDDY.md"))
+
+        res_audit = run_cli("audit", "--dir", str(self.ws), "--strict")
+        self.assertEqual(res_audit.returncode, 0, res_audit.stdout + res_audit.stderr)
+
+        res_unlink = run_cli("unlink", "--dir", str(self.ws), "--tools", ",".join(new_tools))
+        self.assertEqual(res_unlink.returncode, 0, res_unlink.stdout + res_unlink.stderr)
+
+        for key in new_tools:
+            self.assertFalse((self.ws / sw.TOOL_TARGET_MAP[key]).exists())
+        for pruned in (".windsurf", ".trae", ".continue", ".qoder", ".lingma", ".comate"):
+            self.assertFalse((self.ws / pruned).exists())
+
+    def test_qoder_frontmatter_link_audit_and_unlink(self) -> None:
+        run_cli(
+            "init",
+            "--dir",
+            str(self.ws),
+            "--name",
+            "qoder-ws",
+            "--goal",
+            "Qoder frontmatter check",
+            "--deliverable",
+            "Brief",
+            "--audience",
+            "Team",
+            "--lang",
+            "en",
+        )
+        qoder_file = self.ws / ".qoder" / "rules" / "workspace-context.md"
+
+        res_link = run_cli("link", "--dir", str(self.ws), "--tools", "qoder", "--strict")
+        self.assertEqual(res_link.returncode, 0, res_link.stderr)
+        text = read_utf8(qoder_file)
+        self.assertTrue(text.startswith("---\ntrigger: always_on\n---\n\n"))
+
+        # Missing/non-always_on trigger fails audit and is upgraded by link preserving extra YAML keys
+        write_utf8(qoder_file, "---\ndescription: Custom Qoder rule\ntrigger: manual\n---\n\n# User Notes\n")
+        res_bad = run_cli("audit", "--dir", str(self.ws), "--tools", "qoder")
+        self.assertEqual(res_bad.returncode, 1)
+        self.assertIn("trigger: always_on", res_bad.stdout)
+
+        res_fix = run_cli("link", "--dir", str(self.ws), "--tools", "qoder", "--strict")
+        self.assertEqual(res_fix.returncode, 0, res_fix.stderr)
+        fixed = read_utf8(qoder_file)
+        self.assertIn("description: Custom Qoder rule", fixed)
+        self.assertIn("trigger: always_on", fixed)
+        self.assertIn("# User Notes", fixed)
+
+        res_ok = run_cli("audit", "--dir", str(self.ws), "--tools", "qoder", "--strict")
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+        # Unlink with user content keeps file; pure-frontmatter file is removed and .qoder/ pruned
+        run_cli("unlink", "--dir", str(self.ws), "--tools", "qoder")
+        self.assertTrue(qoder_file.is_file())
+        self.assertIn("# User Notes", read_utf8(qoder_file))
+
+        qoder_file.unlink()
+        run_cli("link", "--dir", str(self.ws), "--tools", "qoder", "--strict")
+        run_cli("unlink", "--dir", str(self.ws), "--tools", "qoder")
+        self.assertFalse(qoder_file.exists())
+        self.assertFalse((self.ws / ".qoder").exists())
+
+    def test_aliases_in_link_unlink_audit_and_symmetric_current(self) -> None:
+        run_cli(
+            "init",
+            "--dir",
+            str(self.ws),
+            "--name",
+            "alias-ws",
+            "--goal",
+            "Alias test",
+            "--deliverable",
+            "Memo",
+            "--audience",
+            "Ops",
+            "--lang",
+            "en",
+        )
+        res_link = run_cli(
+            "link",
+            "--dir",
+            str(self.ws),
+            "--tools",
+            "workbuddy,doubao,qwen-go",
+            "--strict",
+        )
+        self.assertEqual(res_link.returncode, 0, res_link.stdout + res_link.stderr)
+        self.assertTrue((self.ws / "CODEBUDDY.md").is_file())
+        self.assertTrue((self.ws / "AGENTS.md").is_file())
+        self.assertFalse((self.ws / "WORKBUDDY.md").exists())
+        self.assertFalse((self.ws / "DOUBAO.md").exists())
+
+        res_aud = run_cli("audit", "--dir", str(self.ws), "--tools", "workbuddy,kimi", "--strict")
+        self.assertEqual(res_aud.returncode, 0, res_aud.stdout + res_aud.stderr)
+
+        # Symmetric --tools current via ACTIVE_AGENT=workbuddy unlinks CODEBUDDY.md without touching AGENTS.md
+        res_cur_unlink = run_cli(
+            "unlink",
+            "--dir",
+            str(self.ws),
+            "--tools",
+            "current",
+            env_overrides={"ACTIVE_AGENT": "workbuddy"},
+        )
+        self.assertEqual(res_cur_unlink.returncode, 0, res_cur_unlink.stderr)
+        self.assertFalse((self.ws / "CODEBUDDY.md").exists())
+        self.assertTrue((self.ws / "AGENTS.md").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()
+

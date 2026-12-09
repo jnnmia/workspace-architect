@@ -95,17 +95,27 @@ Workspace Architect 用清晰的阶段目录、轻量的 L0 路由入口与可�
 
 ## 支持的 AI 工具指针
 
-所有工具入口只通过 `<!-- WORKSPACE CONTEXT START/END -->` 挂载轻量指针，完整规则与状态保留在根目录 `CONTEXT.md` 与 `STATUS.md`：
+全面对齐姊妹项目 `project-architect` 的自动探测与工具生态，支持 15 类国内外主流 AI 助手与 7 个官方规范别名。所有工具入口只通过 `<!-- WORKSPACE CONTEXT START/END -->` 挂载轻量指针，完整规则与状态保留在根目录 `CONTEXT.md` 与 `STATUS.md`：
 
 | 工具键 (`--tools`) | 目标文件 | 挂载形式 |
 |---|---|---|
-| `agents` | `AGENTS.md` | 标记包裹指向 `CONTEXT.md` 与 `STATUS.md` 的相对链接 |
+| `agents` | `AGENTS.md` | 标记包裹指向 `CONTEXT.md` 与 `STATUS.md` 的相对链接（支持别名 `kimi`、`doubao`、`doubao-work`、`qwen-go`、`qwengo`、`qwenwork`） |
 | `claude` | `CLAUDE.md` | 标记包裹相对 `@CONTEXT.md` 导入指令 |
+| `copilot` | `.github/copilot-instructions.md` | 标记包裹相对导航链接 |
 | `gemini` | `GEMINI.md` | 标记包裹相对 `@./CONTEXT.md` 导入指令 |
 | `cursor` | `.cursor/rules/workspace-context.mdc` | 自动补全或修正 `alwaysApply: true` Frontmatter + 相对导航链接 |
-| `copilot` | `.github/copilot-instructions.md` | 标记包裹相对导航链接 |
+| `windsurf` | `.windsurf/rules/workspace-context.md` | 标记包裹相对导航链接（Cascade 规则目录） |
+| `trae` | `.trae/rules/workspace_context.md` | 标记包裹相对导航链接（字节跳动 Trae 规则目录） |
+| `cline` | `.clinerules` | 标记包裹相对导航链接（Cline / Roo Code） |
+| `continue` | `.continue/prompts/workspace-context.md` | 标记包裹相对导航链接（Continue 提示词目录） |
+| `codebuddy` | `CODEBUDDY.md` | 标记包裹相对导航链接（腾讯 CodeBuddy / WorkBuddy 共享项目级指令，支持别名 `workbuddy`） |
+| `qoder` | `.qoder/rules/workspace-context.md` | 自动补全或修正 `trigger: always_on` Frontmatter + 相对导航链接（阿里 Qoder） |
+| `qwen` | `QWEN.md` | 标记包裹相对导航链接（阿里 Qwen Code CLI） |
+| `lingma` | `.lingma/rules/workspace-context.md` | 标记包裹相对导航链接（阿里云通义灵码） |
+| `comate` | `.comate/rules/workspace-context.mdr` | 标记包裹相对导航链接（百度文心快码 Comate / Zulu `.mdr` 规则文件） |
+| `iflow` | `IFLOW.md` | 标记包裹相对导航链接（阿里 iFlow CLI） |
 
-> **确认制与对称性规则**：`--tools` 没有默认值，省略直接报错（退出码 `2`）。只有在用户确认 `detect` 探测范围后方可使用 `--tools auto` 或 `--tools current`：`current` 仅匹配活跃运行 Agent 且在 `link`/`unlink` 之间 100% 对称；`auto` 仅当 `AGENTS.md` 已存在于根目录时才顺带更新。
+> **确认制、自动探测与对称性规则**：`--tools` 没有默认值，省略直接报错（退出码 `2`）。`detect` 支持 `ACTIVE_AGENT`/`CURRENT_AGENT`/`AGENT_TOOL` 显式覆盖、国内外工具环境变量、终端/askpass 标记、锚定父进程名与落盘痕迹四层自动探测；对遵循 `CODEBUDDY.md` 或 `AGENTS.md` 开放标准的客户端（WorkBuddy、豆包工作、千问 Go / QwenWork、Kimi），传入别名即自动归一化至官方目标文件，不污染目录。只有在用户确认 `detect` 探测范围后方可使用 `--tools auto` 或 `--tools current`：`current` 仅匹配活跃运行 Agent 且在 `link`/`unlink` 之间 100% 对称；`auto` 仅当 `AGENTS.md` 已存在于根目录时才顺带更新。
 
 ---
 
@@ -294,6 +304,7 @@ pytest -v
 
 | 版本 | 发布日期 | 变更说明 |
 |---|---|---|
+| **v0.3.0** | 2026-12-09 | 自动探测与工具生态全面对齐姊妹项目 `project-architect`（覆盖 15 类国内外 AI 工具 + 7 个官方规范别名）：补齐 Windsurf、Trae、Cline、Continue 支持，新增腾讯 CodeBuddy / WorkBuddy（`CODEBUDDY.md`）、阿里 Qoder（`.qoder/rules/workspace-context.md`，自动补全与审计 `trigger: always_on` Frontmatter）、Qwen Code CLI（`QWEN.md`）、通义灵码（`.lingma/rules/workspace-context.md`）、百度文心快码 Comate / Zulu（`.comate/rules/workspace-context.mdr`）与 iFlow CLI（`IFLOW.md`）；新增 `workbuddy`、`doubao`、`doubao-work`、`qwen-go`、`qwengo`、`qwenwork`、`kimi` 别名归一化与 `ACTIVE_AGENT` / `CURRENT_AGENT` / `AGENT_TOOL` 显式覆盖、终端/askpass 与锚定父进程自动探测（同时保持 `--tools current` 100% 对称）。测试用例 79 -> 86。 |
 | **v0.2.0** | 2026-12-09 | 全面强化安全与审计契约：加固 `resolve_within`（拦截空字节、Windows 盘符与符号链接循环）并统一 `PermissionError`/I/O 为退出码 `2`；升级 CommonMark 词法扫描、`STATUS.md` 活跃阶段与反幽灵进度 `[x]` 审计、阶段 4 独立 `##` 标题检查及 L1 `_workspace/*.md` 审计；无损修复损坏标记与符号链接安全 `unlink`，确保 `--tools current` 100% 对称、`.mdc` 强制 `alwaysApply: true`；为全部预设阶段补齐专属操作剧本与 `[PREV_OUTPUTS_LINK]` 串联，新增拓扑决策矩阵与扩充至 75+ 项单元测试。 |
 | **v0.1.0** | 2026-12-09 | 首个公开版本发布。提供面向非工程任务的 L0-L3 渐进上下文脚手架、5 类内建阶段预设、`inventory` 工程项目识别分流、`add-stage` 动态扩展、基于确认制标记的 `link`/`unlink` 指针挂载、只读 `audit` 检查（断链、阶段契约、占位符、体积预算）以及全套跨平台单元测试。 |
 

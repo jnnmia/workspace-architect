@@ -1,10 +1,10 @@
 ---
 name: workspace-architect
-description: "用于规划、初始化与审计多阶段非工程工作区（调研、长文写作、项目策划、客户交付与知识库沉淀）。采用 L0-L3 渐进披露上下文架构（CONTEXT.md / STATUS.md / _workspace/ / stages/ / materials/），强制素材核验与人工评审卡点，并通过轻量指针按需挂载至 AGENTS.md、Claude Code、Gemini CLI、Cursor 与 Copilot。明确不用于软件源代码项目（工程类需求请转用 jnnmia/project-architect）。"
+description: "用于规划、初始化与审计多阶段非工程工作区（调研、长文写作、项目策划、客户交付与知识库沉淀）。采用 L0-L3 渐进披露上下文架构（CONTEXT.md / STATUS.md / _workspace/ / stages/ / materials/），强制素材核验与人工评审卡点，并通过轻量指针按需挂载至 AGENTS.md、Claude Code、Gemini CLI、Cursor、Copilot、Windsurf、Trae、Cline、Continue 及 CodeBuddy/WorkBuddy、Qoder、Qwen Code、通义灵码、百度 Comate、iFlow 等国内外工具。明确不用于软件源代码项目（工程类需求请转用 jnnmia/project-architect）。"
 compatibility: "需要本地已安装 Python 3.9+ 环境（仅使用标准库，零第三方依赖）。"
 allowed-tools: read edit glob grep bash
 metadata:
-  version: "0.2.0"
+  version: "0.3.0"
   author: jnnmia
   agent_created: true
   tags:
@@ -74,8 +74,8 @@ metadata:
 
 **先探测确认，再挂载指针；严禁未经确认全量写入工具文件。**
 
-`link` 与 `unlink` 支持工具键 `agents`（`AGENTS.md`）、`claude`（`CLAUDE.md`）、`gemini`（`GEMINI.md`）、`cursor`（`.cursor/rules/workspace-context.mdc`，自动补全/修正 `alwaysApply: true`）、`copilot`（`.github/copilot-instructions.md`）：
-1. **先探测**：运行 `detect --dir <路径>`（支持 `--active-only`、`--fail-if-empty`，严格只读）。
+`link` 与 `unlink` 支持 15 类国内外工具键：`agents`（`AGENTS.md`）、`claude`（`CLAUDE.md`）、`copilot`（`.github/copilot-instructions.md`）、`gemini`（`GEMINI.md`）、`cursor`（`.cursor/rules/workspace-context.mdc`，自动补全/修正 `alwaysApply: true`）、`windsurf`（`.windsurf/rules/workspace-context.md`）、`trae`（`.trae/rules/workspace_context.md`）、`cline`（`.clinerules`）、`continue`（`.continue/prompts/workspace-context.md`）、`codebuddy`（`CODEBUDDY.md`）、`qoder`（`.qoder/rules/workspace-context.md`，自动补全/修正 `trigger: always_on`）、`qwen`（`QWEN.md`）、`lingma`（`.lingma/rules/workspace-context.md`）、`comate`（`.comate/rules/workspace-context.mdr`）、`iflow`（`IFLOW.md`），并支持 `workbuddy`、`doubao`、`doubao-work`、`qwen-go`、`qwengo`、`qwenwork`、`kimi` 等官方标准别名（同样支持 `ACTIVE_AGENT` / `CURRENT_AGENT` / `AGENT_TOOL` 显式覆盖）：
+1. **先探测**：运行 `detect --dir <路径>`（支持 `--active-only`、`--fail-if-empty`，严格只读；探测逻辑与 `project-architect` 完全一致）。
 2. **再确认**：展示识别到的活跃 Agent 与目录已有痕迹，让用户明确点名需要挂载的子集（`--tools` 无默认值，省略直接报错退出码 `2`；只有在用户明确同意采用 `detect` 展示的范围后方可使用 `--tools auto` 或 `--tools current`。注：`--tools current` 仅匹配活跃 Agent 且对 `link`/`unlink` 100% 对称，绝不隐式新增 `AGENTS.md`；`--tools auto` 仅在根目录已存在 `AGENTS.md` 时顺带纳管更新）。
 3. **先预览再写入**：先跑 `link --dir <路径> --tools "<确认子集>" --strict --dry-run`（混合有效键与无效键会原子性报错，不碰磁盘），再去掉 `--dry-run` 写入，最后运行 `audit --strict`。
 
@@ -119,7 +119,7 @@ python scripts/scaffold_workspace.py unlink --dir <工作区路径> --tools "cla
 | 码 | 含义 |
 |---|---|
 | `0` | 成功（包含 `detect`、`inventory` 探测完成，即使结果为空也默认返回 `0`） |
-| `1` | 规则/结构失败：`audit` 发现断链、缺失阶段 `CONTEXT.md` 或 4 个独立必备章节、`STATUS.md` 活跃阶段不一致或幽灵进度 `[x]`（`outputs/` 为空）、`.mdc` 缺少 `alwaysApply: true`、指针漂移/标记损坏/空 `--tools`（或 `--strict` 下未替换占位符、孤儿阶段、超预算告警）、`link --strict` 缺少 `CONTEXT.md`、非法或重复前缀阶段 slug、`--tools` 含未知工具键、`detect --fail-if-empty` 未命中 |
+| `1` | 规则/结构失败：`audit` 发现断链、缺失阶段 `CONTEXT.md` 或 4 个独立必备章节、`STATUS.md` 活跃阶段不一致或幽灵进度 `[x]`（`outputs/` 为空）、Cursor `.mdc` 缺少 `alwaysApply: true` 或 Qoder 规则缺少 `trigger: always_on`、指针漂移/标记损坏/空 `--tools`（或 `--strict` 下未替换占位符、孤儿阶段、超预算告警）、`link --strict` 缺少 `CONTEXT.md`、非法或重复前缀阶段 slug、`--tools` 含未知工具键、`detect --fail-if-empty` 未命中 |
 | `2` | I/O 或参数失败：目标 `--dir` 不存在或非目录、权限不足（`PermissionError`）、路径/空字节/Windows 盘符或符号链接逃出工作区根目录、目录同名冲突、非 UTF-8 文件编码、缺少模板资产、缺少必填参数（如 `--tools`）或数值参数为负 |
 
 所有生成文件统一为 **UTF-8 无 BOM + LF 换行**，在 Windows 与 Linux 上产出一致。
@@ -163,5 +163,5 @@ python scripts/scaffold_workspace.py unlink --dir <工作区路径> --tools "cla
 1. **禁止混淆工程与非工程**：检测到代码构建清单或大量源码时，禁止强行搭建非工程阶段树；应引导使用 `jnnmia/project-architect`。
 2. **禁止为一次性小问题过度脚手架**：最多 1~2 个文件的一次性润色/摘要任务，严禁硬塞 `_workspace/` 与 `stages/`。
 3. **禁止膨胀 L0 入口**：禁止将完整访谈纪要、长篇正文或原始表格复制粘贴进根目录 `CONTEXT.md`。
-4. **禁止越权全量挂载工具文件**：未得到用户确认前禁止写入工具上下文文件，严禁擅自铺满全部 5 种工具。
+4. **禁止越权全量挂载工具文件**：未得到用户确认前禁止写入工具上下文文件，严禁擅自铺满全部 15 种工具。
 5. **禁止编造事实与幽灵进度**：`STATUS.md` 只允许对 `outputs/` 已有真实产出的阶段勾选 `[x]`，未核实的外部结论必须显式标注 `[待核实]` / `[UNVERIFIED]`。
