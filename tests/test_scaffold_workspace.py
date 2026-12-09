@@ -94,7 +94,7 @@ class WorkspaceTestCase(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def make_symlink(self, link_path: Path, target: Path, target_is_directory: bool = False) -> None:
+    def make_symlink(self, link_path: Path, target: Path | str, target_is_directory: bool = False) -> None:
         try:
             os.symlink(target, link_path, target_is_directory=target_is_directory)
         except (OSError, NotImplementedError) as exc:
@@ -953,6 +953,11 @@ class TestSecurityIOAndPlatform(WorkspaceTestCase):
             self.make_symlink(self.ws / "escape.md", outside / "secret.txt")
             with self.assertRaises(sw.WorkspaceIOError):
                 sw.resolve_within(self.ws, "escape.md", "--test")
+
+            self.make_symlink(self.ws / "dangling_escape.md", os.path.join("..", "outside_dangling.txt"))
+            with self.assertRaises(sw.WorkspaceIOError) as ctx_err:
+                sw.resolve_within(self.ws, "dangling_escape.md", "--test")
+            self.assertIn("outside", str(ctx_err.exception))
 
             a = self.ws / "loop_a"
             b = self.ws / "loop_b"
