@@ -4,7 +4,7 @@ description: "用于规划、初始化与审计多阶段非工程工作区（调
 compatibility: "需要本地已安装 Python 3.9+ 环境（仅使用标准库，零第三方依赖）。"
 allowed-tools: read edit glob grep bash
 metadata:
-  version: "0.3.0"
+  version: "0.3.1"
   author: jnnmia
   agent_created: true
   tags:
@@ -87,6 +87,7 @@ python scripts/scaffold_workspace.py inventory --dir <工作区路径> --json
 python scripts/scaffold_workspace.py detect --dir <工作区路径>
 
 # 1. 初始化多阶段工作区（支持 --preset、--stages、--deliverable、--audience、--lang、--force）
+#    注：若省略 --deliverable / --audience，_workspace/brief.md 会保留对应占位符，需在运行 audit --strict 前补填
 python scripts/scaffold_workspace.py init \
   --dir <工作区路径> \
   --name "<工作区名称>" \

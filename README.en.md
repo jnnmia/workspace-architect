@@ -225,8 +225,9 @@ python scripts/scaffold_workspace.py unlink --dir ./my-research --tools "claude"
 [SUCCESS] Stage '05-fact-check' is ready.
 
 [DRY-RUN] would create .../my-research/AGENTS.md (0 -> 196 bytes, +196)
-[DRY-RUN] would create .../my-research/CLAUDE.md (0 -> 79 bytes, +79)
-[SUCCESS] Preview complete: 2 file(s) would be updated/created. No changes written to disk.
+[DRY-RUN] would create .../my-research/CLAUDE.md (0 -> 76 bytes, +76)
+[SUCCESS] Preview complete: 2 file(s) would be affected.
+[DRY-RUN] Nothing was written. Re-run without --dry-run to apply.
 
 [PASS] Audited 9 workspace file(s) and 2 tool pointer file(s): links valid, structure healthy.
 ```
@@ -303,6 +304,7 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md). All changes must keep zero runtime dep
 
 | Version | Release Date | Description |
 |---|---|---|
+| **v0.3.1** | 2026-12-09 | Adversarial-audit hardening: fixes multi-line HTML comments swallowing link checks, `unlink` pruning through symlinked parents, Qoder/Cursor frontmatter edge cases (empty block, duplicate keys, inline comments, `alwaysApply: true`), askpass false positives, `qwen_go`/`qwen-work` process names, `@mention` mis-detected as import, `add-stage` notice ordering; adds leaf-file signature detection and regression tests. Test suite: 86 -> 94 cases. |
 | **v0.3.0** | 2026-12-09 | Aligns auto-detection and supported tool ecosystem 1:1 with sister skill `project-architect` (15 canonical international and Chinese AI tools + 7 official standard aliases): adds Windsurf, Trae, Cline, Continue, Tencent CodeBuddy / WorkBuddy (`CODEBUDDY.md`), Alibaba Qoder (`.qoder/rules/workspace-context.md` with automatic `trigger: always_on` YAML frontmatter injection and audit validation), Qwen Code CLI (`QWEN.md`), Tongyi Lingma (`.lingma/rules/workspace-context.md`), Baidu Comate / Zulu (`.comate/rules/workspace-context.mdr`), and iFlow CLI (`IFLOW.md`); adds `workbuddy`, `doubao`, `doubao-work`, `qwen-go`, `qwengo`, `qwenwork`, and `kimi` friendly aliases plus `ACTIVE_AGENT` / `CURRENT_AGENT` / `AGENT_TOOL` explicit overrides, terminal/askpass markers, and anchored ancestor-process detection while keeping `--tools current` 100% symmetric. Test suite: 79 -> 86 cases. |
 | **v0.2.0** | 2026-12-09 | Major hardening & parity release: strengthened `resolve_within` (blocks null bytes, Windows drive paths, symlink loops) and mapped `PermissionError`/I/O failures cleanly to exit `2`; upgraded CommonMark-aware link/comment lexer, `STATUS.md` active-stage & anti-ghost-progress `[x]` auditing, 4-distinct-heading stage enforcement, and L1 `_workspace/*.md` auditing; added lossless marker recovery, symlink-safe `unlink`, 100% symmetric `--tools current` handling, `.mdc` `alwaysApply: true` enforcement, tailored domain stage playbooks wired with `[PREV_OUTPUTS_LINK]`, expanded topology guides, and 75+ unit tests. |
 | **v0.1.0** | 2026-12-09 | Initial release. Introduces L0-L3 progressive-context scaffolding for non-engineering workflows, 5 built-in presets, `inventory` engineering-redirect guardrail, dynamic `add-stage`, consent-gated `link`/`unlink` pointers, read-only `audit` (broken links, stage contracts, unresolved placeholders, size budgets), and cross-platform unit tests. |

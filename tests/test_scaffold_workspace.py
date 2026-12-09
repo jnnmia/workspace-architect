@@ -1052,7 +1052,7 @@ class TestDocsAndRepoContracts(unittest.TestCase):
         m_sk = re.search(r'(?m)^\s*version:\s*"?([0-9]+\.[0-9]+\.[0-9]+)"?\s*$', skill_text)
         self.assertIsNotNone(m_sk)
         self.assertEqual(m_py.group(1), m_sk.group(1))
-        self.assertEqual(m_py.group(1), "0.3.0")
+        self.assertEqual(m_py.group(1), "0.3.1")
 
     def test_skill_md_documents_cli_flags_exit_codes_and_no_hardcoded_install_prefix(self) -> None:
         skill_text = read_utf8(SKILL_ROOT / "SKILL.md")
@@ -1479,6 +1479,69 @@ class TestAlignedAutoDetectAndDomesticAgents(WorkspaceTestCase):
         self.assertEqual(res_cur_unlink.returncode, 0, res_cur_unlink.stderr)
         self.assertFalse((self.ws / "CODEBUDDY.md").exists())
         self.assertTrue((self.ws / "AGENTS.md").is_file())
+
+
+class TestAuditRound2Regressions(WorkspaceTestCase):
+    """Regression tests for the v0.3.1 adversarial audit fixes."""
+
+    def test_multiline_html_comment_does_not_swallow_later_broken_link(self) -> None:
+        self.init_clean(self.ws)
+        ctx = self.ws / "CONTEXT.md"
+        ctx.write_text(
+            read_utf8(ctx) + "\n<!-- a\nmultiline -->\n\n[bad](missing-file.md)\n",
+            encoding="utf-8",
+            newline="",
+        )
+        res = run_cli("audit", "--dir", str(self.ws))
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+
+    def test_at_mention_is_not_an_import_but_mdr_is(self) -> None:
+        self.assertIsNone(sw._AT_IMPORT_RE.search("@john.doe"))
+        self.assertIsNotNone(sw._AT_IMPORT_RE.search("@rules/x.mdr"))
+        self.assertIsNotNone(sw._AT_IMPORT_RE.search("@CONTEXT.md"))
+
+    def test_qwen_go_and_work_process_names_map_to_agents(self) -> None:
+        for name in ("qwen_go", "qwen-work", "qwen_work"):
+            found = sw.detect_active_agents(env=clean_env(), proc_names=[name])
+            self.assertEqual([k for k, _ in found], ["agents"], name)
+
+    def test_askpass_new_negatives_and_positives(self) -> None:
+        for bad in ("/home/cursor/vscode/askpass.sh", "/opt/cursor-theme/askpass.sh"):
+            self.assertEqual(sw.detect_active_agents(env=clean_env(VSCODE_GIT_ASKPASS_MAIN=bad)), [], bad)
+        for good in ("/usr/share/cursor/resources/app/askpass.sh", "C:\\Program Files\\Cursor\\Cursor.exe"):
+            found = sw.detect_active_agents(env=clean_env(VSCODE_GIT_ASKPASS_MAIN=good))
+            self.assertEqual([k for k, _ in found], ["cursor"], good)
+
+    def test_qoder_always_on_frontmatter_edge_cases(self) -> None:
+        out = sw._ensure_qoder_frontmatter("---\n---\nbody\n")
+        self.assertTrue(sw._has_valid_qoder_frontmatter(out))
+        out2 = sw._ensure_qoder_frontmatter('---\ntrigger: "always_on" # keep\n---\nbody\n')
+        self.assertIn("# keep", out2)
+        self.assertTrue(sw._has_valid_qoder_frontmatter(out2))
+        self.assertTrue(sw._has_valid_qoder_frontmatter("---\nalwaysApply: true\n---\nbody\n"))
+
+    def test_leaf_file_signatures_detect_tools(self) -> None:
+        leaf = self.ws / ".windsurf" / "rules" / "workspace-context.md"
+        leaf.parent.mkdir(parents=True)
+        leaf.write_text("x\n", encoding="utf-8")
+        self.assertIn("windsurf", sw.detect_tool_signatures(self.ws))
+
+    def test_unknown_tool_error_lists_aliases(self) -> None:
+        self.init_clean(self.ws)
+        res = run_cli("link", "--dir", str(self.ws), "--tools", "nope")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("aliases", res.stderr + res.stdout)
+
+    def test_unlink_never_deletes_through_symlinked_parent(self) -> None:
+        self.init_clean(self.ws)
+        real = self.ws / "realdir"
+        (real / "rules").mkdir(parents=True)
+        victim = real / "rules" / "workspace-context.mdc"
+        victim.write_text("keep\n", encoding="utf-8")
+        self.make_symlink(self.ws / ".cursor", real, target_is_directory=True)
+        run_cli("unlink", "--dir", str(self.ws), "--tools", "cursor")
+        self.assertTrue(victim.is_file())
+        self.assertTrue(real.is_dir())
 
 
 if __name__ == "__main__":

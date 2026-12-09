@@ -1,6 +1,6 @@
 # Example: Enterprise AI Coding Market Research Workspace
 
-This example demonstrates a staged non-engineering workspace initialized and linked by `workspace-architect` v0.2.0 using the `research` preset.
+This example demonstrates a staged non-engineering workspace initialized and linked by `workspace-architect` v0.3.1 using the `research` preset.
 
 ## Directory Layout
 - `CONTEXT.md`: Lean L0 entry point routing to `STATUS.md`, `_workspace/`, `materials/`, `archive/`, and all four `stages/`.

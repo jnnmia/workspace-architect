@@ -14,7 +14,7 @@
 
 [project]
 name = "workspace-architect"
-version = "0.3.0"
+version = "0.3.1"
 description = "Multi-stage knowledge workspace and progressive context scaffolding tool for AI-assisted non-engineering workflows."
 readme = "README.md"
 authors = [

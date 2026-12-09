@@ -965,15 +965,15 @@ TOOL_SIGNATURES: dict[str, tuple[str, ...]] = {
     "copilot": (".github/copilot-instructions.md",),
     "gemini": ("GEMINI.md", ".gemini"),
     "cursor": (".cursor/rules/workspace-context.mdc", ".cursor/rules", ".cursor", ".cursorrules"),
-    "windsurf": (".windsurf",),
-    "trae": (".trae",),
+    "windsurf": (".windsurf/rules/workspace-context.md", ".windsurf/rules", ".windsurf"),
+    "trae": (".trae/rules/workspace_context.md", ".trae/rules", ".trae"),
     "cline": (".clinerules", ".cline"),
-    "continue": (".continue",),
+    "continue": (".continue/prompts/workspace-context.md", ".continue/prompts", ".continue"),
     "codebuddy": ("CODEBUDDY.md", ".codebuddy", ".workbuddy"),
     "qoder": (".qoder/rules/workspace-context.md", ".qoder/rules", ".qoder"),
     "qwen": ("QWEN.md", ".qwen"),
-    "lingma": (".lingma/rules", ".lingma"),
-    "comate": (".comate/rules", ".comate"),
+    "lingma": (".lingma/rules/workspace-context.md", ".lingma/rules", ".lingma"),
+    "comate": (".comate/rules/workspace-context.mdr", ".comate/rules", ".comate"),
     "iflow": ("IFLOW.md", ".iflow"),
 }
 
@@ -988,7 +988,12 @@ FILE_ONLY_SIGNATURES: frozenset[str] = frozenset({
     ".github/copilot-instructions.md",
     ".cursor/rules/workspace-context.mdc",
     ".cursorrules",
+    ".windsurf/rules/workspace-context.md",
+    ".trae/rules/workspace_context.md",
+    ".continue/prompts/workspace-context.md",
     ".qoder/rules/workspace-context.md",
+    ".lingma/rules/workspace-context.md",
+    ".comate/rules/workspace-context.mdr",
 })
 
 ACTIVE_AGENT_INDICATORS: dict[str, tuple[str, ...]] = {
@@ -1110,7 +1115,7 @@ ACTIVE_AGENT_INDICATORS: dict[str, tuple[str, ...]] = {
 }
 
 ACTIVE_AGENT_PROCESS_PATTERNS: dict[str, re.Pattern[str]] = {
-    "agents": re.compile(r"^(?:antigravity|codex|kimi|doubao|qwen-go|qwengo|qwenwork|qianwen)(?:$|[-_.\s])"),
+    "agents": re.compile(r"^(?:antigravity|codex|kimi|doubao|qwen[-_.]?(?:go|work)|qianwen)(?:$|[-_.\s])"),
     "claude": re.compile(r"^claude(?:$|[-_.\s])"),
     "cursor": re.compile(r"^cursor(?:$|[-_.\s])"),
     "gemini": re.compile(r"^gemini(?:$|[-_.\s])"),
@@ -1120,7 +1125,7 @@ ACTIVE_AGENT_PROCESS_PATTERNS: dict[str, re.Pattern[str]] = {
     "copilot": re.compile(r"^copilot(?:$|[-_.\s])"),
     "codebuddy": re.compile(r"^(?:codebuddy|workbuddy)(?:$|[-_.\s])"),
     "qoder": re.compile(r"^qoder(?:$|[-_.\s])"),
-    "qwen": re.compile(r"^qwen(?!-go(?:$|[-_.\s]))(?:$|[-_.\s])"),
+    "qwen": re.compile(r"^qwen(?![-_.]?(?:go|work)(?:$|[-_.\s]))(?:$|[-_.\s])"),
     "lingma": re.compile(r"^lingma(?:$|[-_.\s])"),
     "comate": re.compile(r"^comate(?:$|[-_.\s])"),
     "iflow": re.compile(r"^iflow(?:$|[-_.\s])"),
@@ -1261,9 +1266,10 @@ def _askpass_matches_ide(lowered: str, ide: str) -> bool:
     """Return True if an askpass env string points to an IDE binary/installation rather than a username."""
     escaped = re.escape(ide)
     pattern = (
-        rf"(?:^|[/\\\s-])(?:\.{escaped}(?:-server)?\b|{escaped}\.app\b|{escaped}\.exe\b|{escaped}-helper\b)"
-        rf"|[/\\](?:applications|programs|opt|bin)[/\\]{escaped}[/\\\s.-]"
-        rf"|[/\\]{escaped}[/\\][^/\\]*askpass"
+        rf"(?:^|[/\\\s])(?:\.{escaped}(?:-server)?\b|{escaped}\.app\b|{escaped}\.exe\b|{escaped}-helper\b)"
+        rf"|(?:^|[/\\\s-])--?helper={escaped}\b"
+        rf"|[/\\](?:applications|programs|program files(?: \(x86\))?|share|snap|opt|bin)[/\\]{escaped}(?:$|[/\\\s.])"
+        rf"|[/\\]{escaped}[/\\]resources[/\\]app[/\\]"
     )
     return bool(re.search(pattern, lowered))
 
@@ -1318,7 +1324,7 @@ def detect_active_agents(
         if target_agent:
             _add(target_agent, f"terminal emulator '{raw_val}'")
 
-    for var in ("VSCODE_GIT_ASKPASS_EXTRA_ARGS", "VSCODE_GIT_ASKPASS_MAIN"):
+    for var in ("VSCODE_GIT_ASKPASS_EXTRA_ARGS", "VSCODE_GIT_ASKPASS_MAIN", "VSCODE_GIT_ASKPASS_NODE"):
         lowered = env_map.get(var, "").lower()
         if not lowered:
             continue
@@ -1433,27 +1439,42 @@ def _resolve_target_tools(
     return selected, unknown
 
 
+def _split_yaml_value_and_comment(raw_rest: str) -> tuple[str, str]:
+    """Split a YAML scalar suffix into (normalized_value, trailing_comment_suffix)."""
+    m = re.match(r"^(.*?)([ \t]*#.*)$", raw_rest)
+    if m:
+        val_part, comment_part = m.group(1), m.group(2)
+    else:
+        val_part, comment_part = raw_rest, ""
+    return val_part.strip().strip("\"'").lower(), comment_part
+
+
 def _ensure_mdc_frontmatter(text: str) -> str:
-    """Ensure Cursor .mdc files start with YAML frontmatter containing alwaysApply: true."""
-    lines = text.splitlines()
+    """Ensure Cursor .mdc files start with YAML frontmatter containing top-level alwaysApply: true."""
+    trimmed = text.lstrip("\r\n")
+    lines = trimmed.splitlines()
     if lines and lines[0].strip() == "---":
         for i in range(1, len(lines)):
             if lines[i].strip() == "---":
                 fm_lines = lines[1:i]
                 updated_fm: list[str] = []
-                has_apply = False
-                for line in fm_lines:
-                    m = re.match(r"^(\s*alwaysApply\s*:)(.*)$", line)
+                last_apply_idx: int | None = None
+                for idx, line in enumerate(fm_lines):
+                    if re.match(r"^alwaysApply[ \t]*:", line):
+                        last_apply_idx = idx
+                for idx, line in enumerate(fm_lines):
+                    m = re.match(r"^(alwaysApply[ \t]*:)(.*)$", line)
                     if m:
-                        has_apply = True
-                        val = m.group(2).strip().split("#", 1)[0].strip().lower()
+                        if idx != last_apply_idx:
+                            continue
+                        val, comment = _split_yaml_value_and_comment(m.group(2))
                         if val != "true":
-                            updated_fm.append(f"{m.group(1).rstrip()} true")
+                            updated_fm.append(f"{m.group(1).rstrip()} true{comment}")
                         else:
                             updated_fm.append(line)
                     else:
                         updated_fm.append(line)
-                if not has_apply:
+                if last_apply_idx is None:
                     updated_fm.append("alwaysApply: true")
                 trailing = "\n" if text.endswith("\n") else ""
                 return "\n".join(["---", *updated_fm, *lines[i:]]) + trailing
@@ -1461,42 +1482,54 @@ def _ensure_mdc_frontmatter(text: str) -> str:
 
 
 def _has_valid_mdc_frontmatter(text: str) -> bool:
-    """Return True if .mdc text begins with valid YAML frontmatter enabling alwaysApply: true."""
+    """Return True if .mdc text begins with valid YAML frontmatter enabling top-level alwaysApply: true."""
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         return False
     for i in range(1, len(lines)):
         if lines[i].strip() == "---":
+            last_val: str | None = None
             for fm_line in lines[1:i]:
-                m = re.match(r"^\s*alwaysApply\s*:(.*)$", fm_line)
+                m = re.match(r"^alwaysApply[ \t]*:(.*)$", fm_line)
                 if m:
-                    val = m.group(1).strip().split("#", 1)[0].strip().lower()
-                    return val == "true"
-            return False
+                    last_val, _ = _split_yaml_value_and_comment(m.group(1))
+            return last_val == "true"
     return False
 
 
 def _ensure_qoder_frontmatter(text: str) -> str:
-    """Ensure Qoder .qoder/rules/*.md files start with YAML frontmatter containing trigger: always_on."""
-    lines = text.splitlines()
+    """Ensure Qoder .qoder/rules/*.md files start with YAML frontmatter enabling always-on loading."""
+    trimmed = text.lstrip("\r\n")
+    lines = trimmed.splitlines()
     if lines and lines[0].strip() == "---":
         for i in range(1, len(lines)):
             if lines[i].strip() == "---":
                 fm_lines = lines[1:i]
+                last_trigger_idx: int | None = None
+                last_apply_val: str | None = None
+                for idx, line in enumerate(fm_lines):
+                    if re.match(r"^trigger[ \t]*:", line):
+                        last_trigger_idx = idx
+                    m_aa = re.match(r"^alwaysApply[ \t]*:(.*)$", line)
+                    if m_aa:
+                        last_apply_val, _ = _split_yaml_value_and_comment(m_aa.group(1))
+                if last_trigger_idx is None and last_apply_val == "true":
+                    trailing = "\n" if text.endswith("\n") else ""
+                    return "\n".join(lines) + trailing
                 updated_fm: list[str] = []
-                has_trigger = False
-                for line in fm_lines:
-                    m = re.match(r"^(\s*trigger\s*:)(.*)$", line)
+                for idx, line in enumerate(fm_lines):
+                    m = re.match(r"^(trigger[ \t]*:)(.*)$", line)
                     if m:
-                        has_trigger = True
-                        val = m.group(2).strip().split("#", 1)[0].strip().strip("\"'").lower()
+                        if idx != last_trigger_idx:
+                            continue
+                        val, comment = _split_yaml_value_and_comment(m.group(2))
                         if val != "always_on":
-                            updated_fm.append(f"{m.group(1).rstrip()} always_on")
+                            updated_fm.append(f"{m.group(1).rstrip()} always_on{comment}")
                         else:
                             updated_fm.append(line)
                     else:
                         updated_fm.append(line)
-                if not has_trigger:
+                if last_trigger_idx is None:
                     updated_fm.append("trigger: always_on")
                 trailing = "\n" if text.endswith("\n") else ""
                 return "\n".join(["---", *updated_fm, *lines[i:]]) + trailing
@@ -1510,18 +1543,18 @@ def _has_valid_qoder_frontmatter(text: str) -> bool:
         return False
     for i in range(1, len(lines)):
         if lines[i].strip() == "---":
+            last_trigger: str | None = None
+            last_apply: str | None = None
             for fm_line in lines[1:i]:
-                m_tr = re.match(r"^\s*trigger\s*:(.*)$", fm_line)
+                m_tr = re.match(r"^trigger[ \t]*:(.*)$", fm_line)
                 if m_tr:
-                    val = m_tr.group(1).strip().split("#", 1)[0].strip().strip("\"'").lower()
-                    if val == "always_on":
-                        return True
-                m_aa = re.match(r"^\s*alwaysApply\s*:(.*)$", fm_line)
+                    last_trigger, _ = _split_yaml_value_and_comment(m_tr.group(1))
+                m_aa = re.match(r"^alwaysApply[ \t]*:(.*)$", fm_line)
                 if m_aa:
-                    val = m_aa.group(1).strip().split("#", 1)[0].strip().strip("\"'").lower()
-                    if val == "true":
-                        return True
-            return False
+                    last_apply, _ = _split_yaml_value_and_comment(m_aa.group(1))
+            if last_trigger is not None:
+                return last_trigger == "always_on"
+            return last_apply == "true"
     return False
 
 
@@ -1718,7 +1751,7 @@ def _plan_eject_marker_section(
             return "delete", "", True
     elif is_qoder:
         fm_match = re.match(
-            r"^---[ \t]*\r?\n[ \t]*trigger[ \t]*:[ \t]*always_on[ \t]*(?:#.*)?\r?\n---[ \t]*$",
+            r"^---[ \t]*\r?\n[ \t]*(?:trigger[ \t]*:[ \t]*['\"]?always_on['\"]?|alwaysApply[ \t]*:[ \t]*['\"]?true['\"]?)[ \t]*(?:#.*)?\r?\n---[ \t]*$",
             stripped_residual,
         )
         if fm_match or not stripped_residual:
@@ -2141,17 +2174,18 @@ def cmd_add_stage(args: argparse.Namespace) -> int:
     stage_ctx_content = _render_stage_context(
         stage_dir, title, goal, None, lang, prev_stage_dir=_prev_stage_dir
     )
+    stage_ctx_file = resolve_within(target_dir, f"stages/{stage_dir}/CONTEXT.md", "--name")
+    stage_existed = _safe_exists(stage_ctx_file)
     _write_if_allowed(
-        resolve_within(target_dir, f"stages/{stage_dir}/CONTEXT.md", "--name"),
+        stage_ctx_file,
         stage_ctx_content,
         force=force,
         label=f"Stage context ({stage_dir})",
     )
 
-    # Advise if prior final stage Handoff still states it is the final stage
-    prior_candidates = [(n, d) for n, d in prior_numbered_dirs if d != stage_dir]
-    if prior_candidates:
-        _, prev_dir = max(prior_candidates)
+    # Advise if prior final stage Handoff still states it is the final stage (only for newly added stages)
+    if not stage_existed and _prior_stage_candidates:
+        _, prev_dir = max(_prior_stage_candidates)
         prev_ctx = resolve_within(target_dir, f"stages/{prev_dir}/CONTEXT.md", "--dir")
         if _safe_is_file(prev_ctx):
             prev_text = read_text(prev_ctx)
@@ -2382,7 +2416,8 @@ def cmd_link(args: argparse.Namespace) -> int:
     if unknown_tools:
         for tool in unknown_tools:
             print(
-                f"[ERROR] Unknown tool key: '{tool}'. Supported: {', '.join(TOOL_TARGET_MAP)}",
+                f"[ERROR] Unknown tool key: '{tool}'. "
+                f"Supported: {', '.join(TOOL_TARGET_MAP)} (aliases: {', '.join(TOOL_ALIASES)})",
                 file=sys.stderr,
             )
         return 1
@@ -2480,7 +2515,8 @@ def cmd_unlink(args: argparse.Namespace) -> int:
     if unknown_tools:
         for tool in unknown_tools:
             print(
-                f"[ERROR] Unknown tool key: '{tool}'. Supported: {', '.join(TOOL_TARGET_MAP)}",
+                f"[ERROR] Unknown tool key: '{tool}'. "
+                f"Supported: {', '.join(TOOL_TARGET_MAP)} (aliases: {', '.join(TOOL_ALIASES)})",
                 file=sys.stderr,
             )
         return 1
@@ -2549,13 +2585,16 @@ def cmd_unlink(args: argparse.Namespace) -> int:
                 else:
                     _safe_unlink(dest_file)
                     print(f"[DELETED] empty tool pointer file: {dest_file}")
-                # Only prune empty non-symlink ancestor dirs along the logical relative path inside target_dir
+                # Find the shallowest symlink ancestor top-down and never rmdir through or at any symlink
                 parts = rel_path.split("/")[:-1]
-                for depth in range(len(parts), 0, -1):
-                    ancestor = target_dir.joinpath(*parts[:depth])
-                    if _is_symlink_or_junction(ancestor):
+                first_sym_idx = len(parts)
+                for idx in range(len(parts)):
+                    if _is_symlink_or_junction(target_dir.joinpath(*parts[: idx + 1])):
+                        first_sym_idx = idx
                         break
-                    if not _safe_is_dir(ancestor):
+                for depth in range(first_sym_idx, 0, -1):
+                    ancestor = target_dir.joinpath(*parts[:depth])
+                    if _is_symlink_or_junction(ancestor) or not _safe_is_dir(ancestor):
                         break
                     try:
                         ancestor.rmdir()
@@ -2581,13 +2620,66 @@ _MD_LINK_RE = re.compile(
 _REF_DEF_RE = re.compile(
     r'(?m)^[ \t]{0,3}\[(?:[^\[\]\n]|\\.)+\]:[ \t]*(<[^<>\n]+>|[^\s\n]+)'
 )
-_AT_IMPORT_RE = re.compile(r"(?m)^[ \t]*@([^\s]+[/\\.][^\s]*)[ \t]*$")
+_AT_IMPORT_RE = re.compile(
+    r"(?m)^[ \t]*@((?:\.\.?/[^\s]+|[^\s]*[/\\][^\s]+|[^\s]+\.(?:md|mdc|mdr|txt|rst|yaml|yml|json|toml)))[ \t]*$",
+    re.IGNORECASE,
+)
 _PLACEHOLDER_RE = re.compile(r"\[([A-Z0-9_]{3,})\]")
 _MD_ESCAPE_RE = re.compile(r'\\([!"#$%&\'()*+,\-./:;<=>?@\[\\\]^_`{|}~])')
 
 
+def _strip_html_comments_on_line(line: str, in_comment: bool) -> tuple[str, bool]:
+    """Strip HTML comments on one line outside inline backtick code spans, tracking multi-line state."""
+    out: list[str] = []
+    pos = 0
+    n = len(line)
+    while pos < n:
+        if in_comment:
+            close_idx = line.find("-->", pos)
+            if close_idx == -1:
+                return "".join(out), True
+            pos = close_idx + 3
+            in_comment = False
+            continue
+        if line[pos] == "`":
+            tick_end = pos
+            while tick_end < n and line[tick_end] == "`":
+                tick_end += 1
+            tick_len = tick_end - pos
+            # Search for matching closing backtick run of exact length on this line
+            scan = tick_end
+            close_pos = -1
+            while scan < n:
+                idx = line.find("`", scan)
+                if idx == -1:
+                    break
+                run_end = idx
+                while run_end < n and line[run_end] == "`":
+                    run_end += 1
+                if run_end - idx == tick_len:
+                    close_pos = run_end
+                    break
+                scan = run_end
+            if close_pos != -1:
+                out.append(line[pos:close_pos])
+                pos = close_pos
+            else:
+                out.append(line[pos:tick_end])
+                pos = tick_end
+            continue
+        if line.startswith("<!--", pos):
+            close_idx = line.find("-->", pos + 4)
+            if close_idx == -1:
+                return "".join(out), True
+            pos = close_idx + 3
+            continue
+        out.append(line[pos])
+        pos += 1
+    return "".join(out), False
+
+
 def _strip_fenced_code_blocks(text: str) -> str:
-    """Drop CommonMark fenced code block bodies (outside HTML comments) before link scanning."""
+    """Drop CommonMark fenced code block bodies and HTML comments outside inline code spans."""
     out: list[str] = []
     in_fence = False
     fence_char = ""
@@ -2597,15 +2689,10 @@ def _strip_fenced_code_blocks(text: str) -> str:
     for line in text.splitlines():
         if not in_fence:
             if in_html_comment:
-                if "-->" in line:
-                    in_html_comment = False
-                    _, after = line.split("-->", 1)
-                    out.append(after)
-                else:
-                    out.append("")
+                cleaned_line, in_html_comment = _strip_html_comments_on_line(line, True)
+                out.append(cleaned_line)
                 continue
 
-            # If a single-line or opening HTML comment appears without code backticks shielding it
             m = re.match(r"^[ \t]*(`{3,}|~{3,})(.*)$", line)
             if m:
                 marker, info = m.group(1), m.group(2)
@@ -2615,14 +2702,8 @@ def _strip_fenced_code_blocks(text: str) -> str:
                     fence_len = len(marker)
                     continue
 
-            # Track multi-line HTML comments outside inline code spans
-            stripped_inline_check = _strip_inline_code_spans_single_line(line)
-            if "<!--" in stripped_inline_check:
-                last_open = stripped_inline_check.rfind("<!--")
-                last_close = stripped_inline_check.rfind("-->")
-                if last_close < last_open:
-                    in_html_comment = True
-            out.append(line)
+            cleaned_line, in_html_comment = _strip_html_comments_on_line(line, False)
+            out.append(cleaned_line)
         else:
             m = re.match(r"^[ \t]*(`{3,}|~{3,})(.*)$", line)
             if m:
@@ -2634,11 +2715,6 @@ def _strip_fenced_code_blocks(text: str) -> str:
                     continue
 
     return "\n".join(out)
-
-
-def _strip_inline_code_spans_single_line(line: str) -> str:
-    """Remove inline backtick spans within a single line."""
-    return re.sub(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)", "", line)
 
 
 def _strip_inline_code_spans(text: str) -> str:

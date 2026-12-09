@@ -69,7 +69,7 @@ python scripts/scaffold_workspace.py add-stage \
 ```
 
 `add-stage` 的同步行为：
-1. 若 `--name` 未带数字前缀，自动取当前最大阶段序号 `+1`（例如 `05-legal-review`）；若已存在重复序号或目标文件/目录冲突且未传 `--force`，则拒绝覆盖（退出码 `1`）。
+1. 若 `--name` 未带数字前缀，自动取当前最大阶段序号 `+1`（例如 `05-legal-review`）；若数字前缀与已有不同阶段冲突则直接拒绝（退出码 `1`，即使传入 `--force`）；若传入完全相同的既有阶段名且未传 `--force`，则安全跳过保留已有内容（退出码 `0`）；目标文件与同名目录冲突则报错退出码 `2`。
 2. 自动匹配当前 `CONTEXT.md` 语言（也可通过 `--lang zh|en` 显式指定），创建 `stages/05-legal-review/CONTEXT.md`（自动关联上一阶段 `outputs/` 作为输入）与 `outputs/.gitkeep`。
 3. 同步更新根目录 `CONTEXT.md` 中 `<!-- STAGES START -->...<!-- STAGES END -->` 阶段路由表，**并同步更新** `STATUS.md` 中 `<!-- STAGE PROGRESS START -->...<!-- STAGE PROGRESS END -->` 阶段进度清单。
 4. 若检测到上一阶段（如 `04-edit`）的 `Handoff` 仍标注“最终阶段”，控制台会输出 `[NOTICE]` 提醒补充向新阶段的交接链接。
