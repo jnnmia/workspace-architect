@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1625,6 +1626,99 @@ class TestAuditRound2Regressions(WorkspaceTestCase):
         run_cli("unlink", "--dir", str(self.ws), "--tools", "cursor")
         self.assertTrue(victim.is_file())
         self.assertTrue(real.is_dir())
+
+
+class TestReviewFixRegressions(WorkspaceTestCase):
+    """Regression tests for the six confirmed findings of the whole-project review."""
+
+    def test_link_regexes_resist_catastrophic_backtracking(self) -> None:
+        crafted_dest = "[x](" + "\\a" * 26
+        crafted_ref = "[" + "\\a" * 26 + "x"
+        start = time.perf_counter()
+        self.assertIsNone(sw._MD_LINK_RE.search(crafted_dest))
+        self.assertIsNone(sw._REF_DEF_RE.search(crafted_ref))
+        self.assertLess(time.perf_counter() - start, 2.0)
+
+    def test_audit_completes_on_crafted_backslash_link(self) -> None:
+        self.init_clean(self.ws, "--lang", "en")
+        ctx = self.ws / "CONTEXT.md"
+        write_utf8(ctx, read_utf8(ctx) + "\n[x](" + "\\a" * 26 + "\n")
+        res = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT_PATH), "audit", "--dir", str(self.ws)],
+            capture_output=True, text=True, encoding="utf-8", env=clean_env(), timeout=30,
+        )
+        self.assertIn(res.returncode, (0, 1))
+
+    def test_add_stage_mid_insertion_links_real_successor(self) -> None:
+        self.init_clean(self.ws, "--stages", "01-alpha,03-gamma", "--lang", "en")
+        res = run_cli("add-stage", "--dir", str(self.ws), "--name", "02-beta")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        beta = read_utf8(self.ws / "stages" / "02-beta" / "CONTEXT.md")
+        self.assertIn("../03-gamma/CONTEXT.md", beta)
+        self.assertNotIn("Final stage complete", beta)
+        self.assertTrue((self.ws / "stages" / "03-gamma").is_dir())
+
+    def test_add_stage_append_at_end_still_marks_final(self) -> None:
+        self.init_clean(self.ws, "--stages", "01-alpha", "--lang", "en")
+        res = run_cli("add-stage", "--dir", str(self.ws), "--name", "02-beta")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        beta = read_utf8(self.ws / "stages" / "02-beta" / "CONTEXT.md")
+        self.assertIn("Final stage complete", beta)
+
+    def test_add_stage_inherits_structural_language_not_lone_cjk(self) -> None:
+        self.init_clean(self.ws, "--lang", "en", "--name", "测试项目", "--goal", "Evaluate tools")
+        res = run_cli("add-stage", "--dir", str(self.ws), "--name", "extra")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        extra = read_utf8(self.ws / "stages" / "05-extra" / "CONTEXT.md")
+        self.assertIn("## Inputs", extra)
+        self.assertNotIn("## 输入", extra)
+
+    def test_audit_ghost_progress_rejects_empty_subdirectory(self) -> None:
+        self.init_clean(self.ws, "--preset", "research", "--lang", "en")
+        st = self.ws / "STATUS.md"
+        write_utf8(st, read_utf8(st).replace("- [ ] `01-scope`", "- [x] `01-scope`"))
+        sub = self.ws / "stages" / "01-scope" / "outputs" / "empty-subdir"
+        sub.mkdir()
+        res = run_cli("audit", "--dir", str(self.ws))
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("ghost progress", res.stdout)
+        write_utf8(sub / "note.md", "# Done\n")
+        res2 = run_cli("audit", "--dir", str(self.ws))
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+
+    def test_init_rejects_prefix_collision_when_l0_missing(self) -> None:
+        self.init_clean(self.ws, "--preset", "research", "--lang", "en")
+        (self.ws / "CONTEXT.md").unlink()
+        res = run_cli(
+            "init", "--dir", str(self.ws), "--preset", "general", "--lang", "en",
+            "--deliverable", "X", "--audience", "Y",
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("collides", res.stderr)
+        self.assertFalse((self.ws / "stages" / "01-intake").exists())
+        self.assertTrue((self.ws / "stages" / "01-scope").is_dir())
+
+    def test_init_same_preset_rebuilds_missing_l0_without_collision(self) -> None:
+        self.init_clean(self.ws, "--preset", "research", "--lang", "en")
+        (self.ws / "CONTEXT.md").unlink()
+        res = run_cli(
+            "init", "--dir", str(self.ws), "--preset", "research", "--lang", "en",
+            "--deliverable", "X", "--audience", "Y",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((self.ws / "CONTEXT.md").is_file())
+        stages = sorted(p.name for p in (self.ws / "stages").iterdir() if p.is_dir())
+        self.assertEqual(stages, ["01-scope", "02-sources", "03-synthesis", "04-report"])
+
+    def test_init_succeeds_with_non_utf8_stdout(self) -> None:
+        d = self.ws / "enc_ws"
+        res = run_cli(
+            "init", "--dir", str(d), "--name", "中文工作区", "--goal", "测试目标",
+            "--deliverable", "报告", "--audience", "团队",
+            env_overrides={"PYTHONIOENCODING": "cp1252"},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertTrue((d / "CONTEXT.md").is_file())
 
 
 if __name__ == "__main__":

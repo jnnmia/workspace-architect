@@ -1224,11 +1224,6 @@ INVENTORY_SKIP_DIRS: frozenset[str] = frozenset({
 })
 
 
-def contains_cjk(text: str) -> bool:
-    """Return True if text contains CJK Unified Ideographs."""
-    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
-
-
 def _detect_ancestor_process_names() -> list[str]:
     """Walk parent process chain on Linux /proc and return ancestor process names."""
     if not sys.platform.startswith("linux"):
@@ -1997,6 +1992,25 @@ def cmd_init(args: argparse.Namespace) -> int:
     existing_stage_dirs = [p.name for p in _safe_iterdir(stages_root) if _safe_is_dir(p)]
     already_initialized = _safe_exists(l0_file) and bool(existing_stage_dirs) and not force
 
+    if not already_initialized and not force and existing_stage_dirs:
+        existing_prefixes: dict[int, str] = {}
+        for name in existing_stage_dirs:
+            pm = STAGE_PREFIX_PATTERN.match(name)
+            if pm:
+                existing_prefixes[int(pm.group(1))] = name
+        for stage_dir, _title, _goal in stage_specs:
+            sm = STAGE_PREFIX_PATTERN.match(stage_dir)
+            if sm:
+                num = int(sm.group(1))
+                clash = existing_prefixes.get(num)
+                if clash is not None and clash != stage_dir:
+                    print(
+                        f"[ERROR] Stage numeric prefix '{num:02d}' collides with existing stage '{clash}'. "
+                        "Use '--force' to overwrite or 'add-stage' to append stages.",
+                        file=sys.stderr,
+                    )
+                    return 1
+
     _write_if_allowed(
         resolve_within(target_dir, "materials/.gitkeep", "--dir"),
         "",
@@ -2116,7 +2130,7 @@ def cmd_add_stage(args: argparse.Namespace) -> int:
     if lang_arg in ("zh", "en"):
         lang = lang_arg
     elif existing_l0_text:
-        lang = "zh" if contains_cjk(existing_l0_text) else "en"
+        lang = _detect_l0_language(existing_l0_text)
     else:
         lang = "zh"
 
@@ -2171,8 +2185,12 @@ def cmd_add_stage(args: argparse.Namespace) -> int:
         (n, d) for n, d in prior_numbered_dirs if _curr_num is not None and n < _curr_num
     ]
     _prev_stage_dir = max(_prior_stage_candidates)[1] if _prior_stage_candidates else None
+    _next_stage_candidates = [
+        (n, d) for n, d in prior_numbered_dirs if _curr_num is not None and n > _curr_num
+    ]
+    _next_stage_dir = min(_next_stage_candidates)[1] if _next_stage_candidates else None
     stage_ctx_content = _render_stage_context(
-        stage_dir, title, goal, None, lang, prev_stage_dir=_prev_stage_dir
+        stage_dir, title, goal, _next_stage_dir, lang, prev_stage_dir=_prev_stage_dir
     )
     stage_ctx_file = resolve_within(target_dir, f"stages/{stage_dir}/CONTEXT.md", "--name")
     stage_existed = _safe_exists(stage_ctx_file)
@@ -2614,11 +2632,11 @@ def cmd_unlink(args: argparse.Namespace) -> int:
 
 _MD_LINK_RE = re.compile(
     r'\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\]\([ \t]*'
-    r'(<[^<>\n]+>|(?:[^\s()<>]|\\.|(?:\((?:[^\s()<>]|\\.)*\)))+)'
+    r'(<[^<>\n]+>|(?:[^\s()<>\\]|\\.|(?:\((?:[^\s()<>\\]|\\.)*\)))+)'
     r'(?:[ \t]+(?:"[^"\n]*"|\'[^\'\n]*\'|\([^)\n]*\)))?[ \t]*\)'
 )
 _REF_DEF_RE = re.compile(
-    r'(?m)^[ \t]{0,3}\[(?:[^\[\]\n]|\\.)+\]:[ \t]*(<[^<>\n]+>|[^\s\n]+)'
+    r'(?m)^[ \t]{0,3}\[(?:[^\[\]\n\\]|\\.)+\]:[ \t]*(<[^<>\n]+>|[^\s\n]+)'
 )
 _AT_IMPORT_RE = re.compile(
     r"(?m)^[ \t]*@((?:\.\.?/[^\s]+|[^\s]*[/\\][^\s]+|[^\s]+\.(?:md|mdc|mdr|txt|rst|yaml|yml|json|toml)))[ \t]*$",
@@ -2864,6 +2882,22 @@ def _check_workspace_links(file_path: Path, text: str, target_dir: Path) -> tupl
     return errors, seen_rel_targets
 
 
+def _has_deliverable_file(path: Path) -> bool:
+    """Return True if path is a file, or a directory containing at least one non-dot file.
+
+    Empty directories and symlinked directories (which are not traversed) do not
+    count as deliverables, so the ghost-progress check requires real artifacts.
+    """
+    if _safe_is_file(path):
+        return True
+    if not _safe_is_dir(path) or _is_symlink_or_junction(path):
+        return False
+    return any(
+        not child.name.startswith(".") and _has_deliverable_file(child)
+        for child in _safe_iterdir(path)
+    )
+
+
 def _audit_status_consistency(
     status_text: str,
     target_dir: Path,
@@ -2921,7 +2955,7 @@ def _audit_status_consistency(
         if _safe_is_dir(outputs_dir):
             deliverables = [
                 p for p in _safe_iterdir(outputs_dir)
-                if not p.name.startswith(".") and (_safe_is_file(p) or _safe_is_dir(p))
+                if not p.name.startswith(".") and _has_deliverable_file(p)
             ]
         if not deliverables:
             errors.append(
@@ -3607,6 +3641,13 @@ def _non_negative_int(value: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(errors="replace")
+            except (ValueError, OSError):
+                pass
     parser = argparse.ArgumentParser(
         prog="scaffold_workspace.py",
         description="Workspace Architect: Multi-stage non-engineering workspace & progressive context scaffolder.",
