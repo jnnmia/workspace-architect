@@ -1487,11 +1487,7 @@ class TestAuditRound2Regressions(WorkspaceTestCase):
     def test_multiline_html_comment_does_not_swallow_later_broken_link(self) -> None:
         self.init_clean(self.ws)
         ctx = self.ws / "CONTEXT.md"
-        ctx.write_text(
-            read_utf8(ctx) + "\n<!-- a\nmultiline -->\n\n[bad](missing-file.md)\n",
-            encoding="utf-8",
-            newline="",
-        )
+        write_utf8(ctx, read_utf8(ctx) + "\n<!-- a\nmultiline -->\n\n[bad](missing-file.md)\n")
         res = run_cli("audit", "--dir", str(self.ws))
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
 
@@ -1506,9 +1502,17 @@ class TestAuditRound2Regressions(WorkspaceTestCase):
             self.assertEqual([k for k, _ in found], ["agents"], name)
 
     def test_askpass_new_negatives_and_positives(self) -> None:
-        for bad in ("/home/cursor/vscode/askpass.sh", "/opt/cursor-theme/askpass.sh"):
+        for bad in (
+            "/home/cursor/vscode/askpass.sh",
+            "/opt/cursor-theme/askpass.sh",
+            "/users/alice-cursor.exe",
+        ):
             self.assertEqual(sw.detect_active_agents(env=clean_env(VSCODE_GIT_ASKPASS_MAIN=bad)), [], bad)
-        for good in ("/usr/share/cursor/resources/app/askpass.sh", "C:\\Program Files\\Cursor\\Cursor.exe"):
+        for good in (
+            "/usr/share/cursor/resources/app/askpass.sh",
+            "/snap/cursor/current/resources/app/askpass.sh",
+            "C:\\Program Files\\Cursor\\Cursor.exe",
+        ):
             found = sw.detect_active_agents(env=clean_env(VSCODE_GIT_ASKPASS_MAIN=good))
             self.assertEqual([k for k, _ in found], ["cursor"], good)
 
@@ -1519,11 +1523,90 @@ class TestAuditRound2Regressions(WorkspaceTestCase):
         self.assertIn("# keep", out2)
         self.assertTrue(sw._has_valid_qoder_frontmatter(out2))
         self.assertTrue(sw._has_valid_qoder_frontmatter("---\nalwaysApply: true\n---\nbody\n"))
+        # Duplicate keys: last wins; ensure_qoder_frontmatter normalises cleanly
+        out3 = sw._ensure_qoder_frontmatter("---\ntrigger: manual\ntrigger: always_on\n---\nbody\n")
+        self.assertTrue(sw._has_valid_qoder_frontmatter(out3))
+        self.assertEqual(out3.count("trigger:"), 1)
+
+    def test_qoder_unlink_preserves_custom_frontmatter_and_strips_pure_always_apply(self) -> None:
+        self.init_clean(self.ws)
+        qpath = self.ws / ".qoder" / "rules" / "workspace-context.md"
+        # Case 1: pure alwaysApply: true + managed block -> unlinking deletes file cleanly
+        write_utf8(qpath, "---\nalwaysApply: true\n---\n")
+        res_link = run_cli("link", "--dir", str(self.ws), "--tools", "qoder")
+        self.assertEqual(res_link.returncode, 0, res_link.stderr)
+        res_aud = run_cli("audit", "--dir", str(self.ws), "--tools", "qoder", "--strict")
+        self.assertEqual(res_aud.returncode, 0, res_aud.stdout + res_aud.stderr)
+        res_un = run_cli("unlink", "--dir", str(self.ws), "--tools", "qoder")
+        self.assertEqual(res_un.returncode, 0, res_un.stderr)
+        self.assertFalse(qpath.exists())
+
+        # Case 2: custom frontmatter only (description + trigger) -> preserved after unlink
+        write_utf8(qpath, "---\ndescription: Custom team Qoder rule\ntrigger: always_on\n---\n")
+        res_link2 = run_cli("link", "--dir", str(self.ws), "--tools", "qoder")
+        self.assertEqual(res_link2.returncode, 0, res_link2.stderr)
+        res_un2 = run_cli("unlink", "--dir", str(self.ws), "--tools", "qoder")
+        self.assertEqual(res_un2.returncode, 0, res_un2.stderr)
+        self.assertTrue(qpath.is_file())
+        self.assertIn("Custom team Qoder rule", read_utf8(qpath))
+
+    def test_dry_run_byte_accuracy_for_qoder_and_comate(self) -> None:
+        self.init_clean(self.ws)
+        res_dry = run_cli("link", "--dir", str(self.ws), "--tools", "qoder,comate", "--dry-run")
+        self.assertEqual(res_dry.returncode, 0, res_dry.stderr)
+        matches = dict(re.findall(r"would create .*?([a-z0-9._/-]+\.mdr?) \(0 -> (\d+) bytes", res_dry.stdout))
+        self.assertTrue(matches, res_dry.stdout)
+
+        res_apply = run_cli("link", "--dir", str(self.ws), "--tools", "qoder,comate")
+        self.assertEqual(res_apply.returncode, 0, res_apply.stderr)
+        qbytes = (self.ws / ".qoder" / "rules" / "workspace-context.md").stat().st_size
+        cbytes = (self.ws / ".comate" / "rules" / "workspace-context.mdr").stat().st_size
+        self.assertIn(str(qbytes), res_dry.stdout)
+        self.assertIn(str(cbytes), res_dry.stdout)
+
+    def test_inventory_recognizes_domestic_agent_files(self) -> None:
+        self.init_clean(self.ws)
+        for rel in (
+            "CODEBUDDY.md",
+            ".qoder/rules/workspace-context.md",
+            "QWEN.md",
+            ".lingma/rules/workspace-context.md",
+            ".comate/rules/workspace-context.mdr",
+            "IFLOW.md",
+        ):
+            write_utf8(self.ws / rel, "# rule\n")
+        for d in (".workbuddy", ".kimi-code", ".doubao", ".qwenwork"):
+            (self.ws / d).mkdir(parents=True, exist_ok=True)
+        res = run_cli("inventory", "--dir", str(self.ws), "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        tools_found = {entry["tool"] for entry in data["tool_files"]}
+        self.assertTrue({"codebuddy", "qoder", "qwen", "lingma", "comate", "iflow"}.issubset(tools_found))
+        on_disk = data["on_disk_tools"]
+        for expected in ("codebuddy", "qoder", "qwen", "lingma", "comate", "iflow", "agents"):
+            self.assertIn(expected, on_disk)
+
+    def test_detect_active_only_with_alias_override(self) -> None:
+        res1 = run_cli("detect", "--dir", str(self.ws), "--active-only", env_overrides={"ACTIVE_AGENT": "workbuddy"})
+        self.assertEqual(res1.returncode, 0)
+        self.assertEqual(res1.stdout.strip(), "codebuddy")
+        res2 = run_cli("detect", "--dir", str(self.ws), "--active-only", env_overrides={"ACTIVE_AGENT": "kimi"})
+        self.assertEqual(res2.returncode, 0)
+        self.assertEqual(res2.stdout.strip(), "agents")
+
+    def test_add_stage_notice_only_for_new_stage_and_prior_stage_order(self) -> None:
+        self.init_clean(self.ws, "--preset", "research")
+        res1 = run_cli("add-stage", "--dir", str(self.ws), "--name", "05-review")
+        self.assertEqual(res1.returncode, 0, res1.stderr)
+        self.assertIn("[NOTICE]", res1.stderr)
+        # Re-running add-stage on existing stage is idempotent and does not repeat new-stage handoff notice
+        res2 = run_cli("add-stage", "--dir", str(self.ws), "--name", "05-review")
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertNotIn("[NOTICE]", res2.stderr)
 
     def test_leaf_file_signatures_detect_tools(self) -> None:
         leaf = self.ws / ".windsurf" / "rules" / "workspace-context.md"
-        leaf.parent.mkdir(parents=True)
-        leaf.write_text("x\n", encoding="utf-8")
+        write_utf8(leaf, "x\n")
         self.assertIn("windsurf", sw.detect_tool_signatures(self.ws))
 
     def test_unknown_tool_error_lists_aliases(self) -> None:
@@ -1537,7 +1620,7 @@ class TestAuditRound2Regressions(WorkspaceTestCase):
         real = self.ws / "realdir"
         (real / "rules").mkdir(parents=True)
         victim = real / "rules" / "workspace-context.mdc"
-        victim.write_text("keep\n", encoding="utf-8")
+        write_utf8(victim, "keep\n")
         self.make_symlink(self.ws / ".cursor", real, target_is_directory=True)
         run_cli("unlink", "--dir", str(self.ws), "--tools", "cursor")
         self.assertTrue(victim.is_file())

@@ -3222,7 +3222,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
                 tools_arg, target_dir, include_existing_agents=False
             )
             for tool in unknown_tools:
-                msg = f"Unknown tool key: '{tool}'. Supported: {', '.join(TOOL_TARGET_MAP)}"
+                msg = (
+                    f"Unknown tool key: '{tool}'. "
+                    f"Supported: {', '.join(TOOL_TARGET_MAP)} (aliases: {', '.join(TOOL_ALIASES)})"
+                )
                 print(f"[ERROR] {msg}", file=sys.stderr)
                 errors.append(msg)
             if not selected_tools and not unknown_tools:
@@ -3729,7 +3732,11 @@ def main(argv: list[str] | None = None) -> int:
     p_audit.add_argument(
         "--tools",
         default=None,
-        help="Optional comma-separated tool keys to audit (e.g. 'agents,claude', 'auto', or 'current'; default: all existing linked files)",
+        help=(
+            "Optional comma-separated tool keys to audit "
+            f"(e.g. 'agents,claude', 'auto', or 'current'; aliases: {', '.join(TOOL_ALIASES)}; "
+            "default: all existing linked files)"
+        ),
     )
     p_audit.add_argument(
         "--max-l0-lines",

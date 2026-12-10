@@ -238,7 +238,7 @@ python scripts/scaffold_workspace.py unlink --dir ./my-research --tools "claude"
 | 码 | 含义 |
 |---|---|
 | `0` | 成功（包含 `detect`、`inventory` 探测完成，即使结果为空也返回 `0`） |
-| `1` | 规则/结构失败：`audit` 发现断链、缺失阶段 `CONTEXT.md` 或 4 个独立必备章节、`STATUS.md` 活跃阶段矛盾或幽灵进度 `[x]`、`.mdc` 缺少 `alwaysApply: true`、指针漂移/标记损坏/空 `--tools`（或 `--strict` 下未替换占位符、孤儿阶段、体积超标告警）、`link --strict` 缺少 `CONTEXT.md`、非法或重复前缀阶段 slug、`--tools` 出现未知工具键、`detect --fail-if-empty` 无命中 |
+| `1` | 规则/结构失败：`audit` 发现断链、缺失阶段 `CONTEXT.md` 或 4 个独立必备章节、`STATUS.md` 活跃阶段矛盾或幽灵进度 `[x]`、`.mdc` 缺少 `alwaysApply: true` 或 Qoder 缺少 `trigger: always_on`、指针漂移/标记损坏/空 `--tools`（或 `--strict` 下未替换占位符、孤儿阶段、体积超标告警）、`link --strict` 缺少 `CONTEXT.md`、非法或重复前缀阶段 slug、`--tools` 出现未知工具键、`detect --fail-if-empty` 无命中 |
 | `2` | I/O 或参数失败：`--dir` 不存在或为普通文件、权限不足（`PermissionError`）、空字节/Windows 盘符或路径/符号链接逃出根目录、目录同名冲突、非 UTF-8 编码、缺失模板资源、缺少必填参数（如 `--tools`）或数值参数为负 |
 
 所有生成文件统一为 **UTF-8 无 BOM + LF 换行**。
@@ -305,7 +305,7 @@ pytest -v
 
 | 版本 | 发布日期 | 变更说明 |
 |---|---|---|
-| **v0.3.1** | 2026-12-09 | 对抗审查加固：修复多行 HTML 注释吞掉后续链接检查、`unlink` 经符号链接父目录误删、Qoder/Cursor Frontmatter 边界（空块、重复键、行内注释、`alwaysApply: true`）、askpass 误判、`qwen_go`/`qwen-work` 进程名、`@mention` 误判为导入、`add-stage` 提示顺序；补齐叶子文件签名探测并新增回归测试。 测试用例 86 -> 94。 |
+| **v0.3.1** | 2026-12-09 | 对抗审查加固：修复多行 HTML 注释吞掉后续链接检查、`unlink` 经符号链接父目录误删、Qoder/Cursor Frontmatter 边界（空块、重复键、行内注释、`alwaysApply: true`）、askpass 误判、`qwen_go`/`qwen-work` 进程名、`@mention` 误判为导入、`add-stage` 提示顺序；补齐叶子文件签名探测并新增回归测试。 测试用例 86 -> 99。 |
 | **v0.3.0** | 2026-12-09 | 自动探测与工具生态全面对齐姊妹项目 `project-architect`（覆盖 15 类国内外 AI 工具 + 7 个官方规范别名）：补齐 Windsurf、Trae、Cline、Continue 支持，新增腾讯 CodeBuddy / WorkBuddy（`CODEBUDDY.md`）、阿里 Qoder（`.qoder/rules/workspace-context.md`，自动补全与审计 `trigger: always_on` Frontmatter）、Qwen Code CLI（`QWEN.md`）、通义灵码（`.lingma/rules/workspace-context.md`）、百度文心快码 Comate / Zulu（`.comate/rules/workspace-context.mdr`）与 iFlow CLI（`IFLOW.md`）；新增 `workbuddy`、`doubao`、`doubao-work`、`qwen-go`、`qwengo`、`qwenwork`、`kimi` 别名归一化与 `ACTIVE_AGENT` / `CURRENT_AGENT` / `AGENT_TOOL` 显式覆盖、终端/askpass 与锚定父进程自动探测（同时保持 `--tools current` 100% 对称）。测试用例 79 -> 86。 |
 | **v0.2.0** | 2026-12-09 | 全面强化安全与审计契约：加固 `resolve_within`（拦截空字节、Windows 盘符与符号链接循环）并统一 `PermissionError`/I/O 为退出码 `2`；升级 CommonMark 词法扫描、`STATUS.md` 活跃阶段与反幽灵进度 `[x]` 审计、阶段 4 独立 `##` 标题检查及 L1 `_workspace/*.md` 审计；无损修复损坏标记与符号链接安全 `unlink`，确保 `--tools current` 100% 对称、`.mdc` 强制 `alwaysApply: true`；为全部预设阶段补齐专属操作剧本与 `[PREV_OUTPUTS_LINK]` 串联，新增拓扑决策矩阵与扩充至 75+ 项单元测试。 |
 | **v0.1.0** | 2026-12-09 | 首个公开版本发布。提供面向非工程任务的 L0-L3 渐进上下文脚手架、5 类内建阶段预设、`inventory` 工程项目识别分流、`add-stage` 动态扩展、基于确认制标记的 `link`/`unlink` 指针挂载、只读 `audit` 检查（断链、阶段契约、占位符、体积预算）以及全套跨平台单元测试。 |
